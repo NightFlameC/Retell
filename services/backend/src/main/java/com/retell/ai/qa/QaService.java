@@ -13,13 +13,22 @@ import com.retell.ai.rag.RetrievalService;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 
 /**
- * 课程答疑应用服务（先鉴权、校验课堂归属与限流，再开启 SSE 或同步返回）。
+ * 课程答疑应用服务（带 5 分钟课程级问答缓存，落实《回讲_技术实现文档_v1.0.md》7.6 节成本优化策略）。
  */
 public class QaService {
+
+    private static final Duration QA_CACHE_TTL = Duration.ofMinutes(5);
+    private static final int QA_CACHE_MAX_SIZE = 500;
 
     private final AiOrchestrator orchestrator;
     private final CourseAccessPort courseAccessPort;
@@ -27,6 +36,7 @@ public class QaService {
     private final LlmGateway llmGateway;
     private final SseStreamHelper sseStreamHelper;
     private final AiProperties properties;
+    private final Map<String, CachedQaEntry> responseCache = new LinkedHashMap<>(128, 0.75f, true);
 
     public QaService(
             AiOrchestrator orchestrator,
@@ -52,6 +62,26 @@ public class QaService {
     ) {
         PreparedQa prepared = validateAndPrepare(userId, req, requestId);
         String model = llmGateway.resolveModel(ModelClass.FAST);
+        QaExpert.QaOutput cached = lookupCache(prepared.cacheKey());
+
+        if (cached != null) {
+            return sseStreamHelper.startStream(
+                    requestId,
+                    prepared.input().messageId(),
+                    model,
+                    response,
+                    streamSession -> {
+                        streamSession.sendDelta(cached.content());
+                        streamSession.sendDone(new QaDtos.QaDonePayload(
+                                prepared.input().messageId(),
+                                cached.content(),
+                                cached.citations(),
+                                cached.unsupported(),
+                                cached.usage()
+                        ));
+                    }
+            );
+        }
 
         return sseStreamHelper.startStream(
                 requestId,
@@ -61,13 +91,16 @@ public class QaService {
                 streamSession -> orchestrator.qa().streamAnswer(
                         prepared.input(),
                         streamSession::sendDelta,
-                        out -> streamSession.sendDone(new QaDtos.QaDonePayload(
-                                out.messageId(),
-                                out.content(),
-                                out.citations(),
-                                out.unsupported(),
-                                out.usage()
-                        )),
+                        out -> {
+                            putCache(prepared.cacheKey(), out);
+                            streamSession.sendDone(new QaDtos.QaDonePayload(
+                                    out.messageId(),
+                                    out.content(),
+                                    out.citations(),
+                                    out.unsupported(),
+                                    out.usage()
+                            ));
+                        },
                         err -> streamSession.sendError(err.getErrorCode(), err.getMessage()),
                         streamSession::isCancelled
                 )
@@ -76,7 +109,18 @@ public class QaService {
 
     public QaDtos.QaDonePayload answerSync(UUID userId, QaDtos.QaRequest req, String requestId) {
         PreparedQa prepared = validateAndPrepare(userId, req, requestId);
+        QaExpert.QaOutput cached = lookupCache(prepared.cacheKey());
+        if (cached != null) {
+            return new QaDtos.QaDonePayload(
+                    prepared.input().messageId(),
+                    cached.content(),
+                    cached.citations(),
+                    cached.unsupported(),
+                    cached.usage()
+            );
+        }
         QaExpert.QaOutput out = orchestrator.qa().answerSync(prepared.input());
+        putCache(prepared.cacheKey(), out);
         return new QaDtos.QaDonePayload(
                 out.messageId(),
                 out.content(),
@@ -107,11 +151,14 @@ public class QaService {
 
         orchestrator.checkUserQuota(userId);
 
+        String trimmedQuestion = req.question().trim();
+        String cacheKey = userId + "::" + req.sessionId() + "::" + trimmedQuestion.toLowerCase(Locale.ROOT);
+
         List<EvidenceChunk> evidence = retrievalService.search(
                 userId,
                 session.courseId(),
                 req.sessionId(),
-                req.question(),
+                trimmedQuestion,
                 properties.getRagTopK()
         );
 
@@ -123,12 +170,48 @@ public class QaService {
                 session.courseId(),
                 req.sessionId(),
                 req.knowledgePointId(),
-                req.question().trim(),
+                trimmedQuestion,
                 evidence
         );
-        return new PreparedQa(input);
+        return new PreparedQa(input, cacheKey);
     }
 
-    private record PreparedQa(QaExpert.QaInput input) {
+    private QaExpert.QaOutput lookupCache(String key) {
+        Instant now = Instant.now();
+        synchronized (responseCache) {
+            CachedQaEntry entry = responseCache.get(key);
+            if (entry == null) {
+                return null;
+            }
+            if (entry.expiresAt.isBefore(now)) {
+                responseCache.remove(key);
+                return null;
+            }
+            return entry.output;
+        }
+    }
+
+    private void putCache(String key, QaExpert.QaOutput output) {
+        Instant now = Instant.now();
+        synchronized (responseCache) {
+            Iterator<Map.Entry<String, CachedQaEntry>> it = responseCache.entrySet().iterator();
+            while (it.hasNext()) {
+                if (it.next().getValue().expiresAt.isBefore(now)) {
+                    it.remove();
+                }
+            }
+            Iterator<Map.Entry<String, CachedQaEntry>> lru = responseCache.entrySet().iterator();
+            while (responseCache.size() >= QA_CACHE_MAX_SIZE && lru.hasNext()) {
+                lru.next();
+                lru.remove();
+            }
+            responseCache.put(key, new CachedQaEntry(output, now.plus(QA_CACHE_TTL)));
+        }
+    }
+
+    private record PreparedQa(QaExpert.QaInput input, String cacheKey) {
+    }
+
+    private record CachedQaEntry(QaExpert.QaOutput output, Instant expiresAt) {
     }
 }

@@ -6,17 +6,24 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * 回讲状态机与帮助级别（L0~L3）决策器（《回讲_技术实现文档_v1.0.md》6.4 节 & 《回讲_接口规范_v1.0.md》6.3 节）：
- * - 默认 L0（先让学生自己讲）；
- * - 学生显式传入 L0/L1/L2/L3 时严格采用；传入 AUTO 时按上一轮状态与卡壳特征自动升降级；
- * - L3 完整讲解之后下一轮 AUTO 必须回落到 L0 重新验证，防止跳过理解闭环；
- * - 超过最大轮次（默认 8 轮）强制标记 is_final=true 收敛至 SUMMARY，绝不无限循环。
+ * 升级版苏格拉底回讲状态机（《回讲_技术实现文档_v1.0.md》6.4 节 & 《回讲_接口规范_v1.0.md》6.3 节）：
+ * 1. 状态流转：[*] -> ASK -> WAIT_ANSWER -> EVALUATE -> (HINT | ASK | SUMMARY) -> [*]
+ * 2. 帮助级别自适应：
+ *    - 默认 L0（先让学生自己讲）；
+ *    - 连续卡壳时平滑递进 L0 -> L1 -> L2；
+ *    - 显式请求 L3 给出完整讲解时，当轮严禁直接判定通关（canFinishThisTurn=false），
+ *      且下一轮 AUTO 强制回落到 L0 要求学生用自己的话重新验证（L3 后必须重验规则）；
+ * 3. 苏格拉底追问策略多样性：根据已问过的 question_type 序列自动推进追问维度
+ *    （EXPLAIN -> BOUNDARY -> EXAMPLE -> EVIDENCE -> TRANSFER），避免单调重复提问。
  */
 public class TeachbackStateMachine {
 
     private static final Set<String> VALID_REQUESTED_HELP = Set.of("AUTO", "L0", "L1", "L2", "L3");
     private static final List<String> STUCK_KEYWORDS = List.of(
-            "不会", "不知道", "不清楚", "忘了", "卡住", "提示", "怎么讲", "没听懂", "讲一下"
+            "不会", "不知道", "不清楚", "忘了", "卡住", "提示", "怎么讲", "没听懂", "讲一下", "想不出", "救命"
+    );
+    private static final List<String> SOCRATIC_PROGRESSION = List.of(
+            "EXPLAIN", "BOUNDARY", "EXAMPLE", "EVIDENCE", "TRANSFER"
     );
 
     private final int maxAssistantTurns;
@@ -31,6 +38,16 @@ public class TeachbackStateMachine {
             String studentContent,
             int completedAssistantTurns
     ) {
+        return planNextTurn(requestedHelpLevel, lastAssistantHelpLevel, studentContent, completedAssistantTurns, List.of());
+    }
+
+    public TurnDecision planNextTurn(
+            String requestedHelpLevel,
+            String lastAssistantHelpLevel,
+            String studentContent,
+            int completedAssistantTurns,
+            List<String> previousQuestionTypes
+    ) {
         String reqHelp = (requestedHelpLevel == null || requestedHelpLevel.isBlank())
                 ? "AUTO"
                 : requestedHelpLevel.trim().toUpperCase();
@@ -39,15 +56,16 @@ public class TeachbackStateMachine {
             throw AiException.validation("help_level", "help_level must be one of AUTO, L0, L1, L2, L3");
         }
 
-        String resolvedHelp;
-        if (!"AUTO".equals(reqHelp)) {
-            resolvedHelp = reqHelp;
-        } else {
-            resolvedHelp = resolveAutoHelpLevel(lastAssistantHelpLevel, studentContent);
-        }
+        boolean reverifyingAfterL3 = "L3".equalsIgnoreCase(lastAssistantHelpLevel);
+        String resolvedHelp = !"AUTO".equals(reqHelp)
+                ? reqHelp
+                : resolveAutoHelpLevel(lastAssistantHelpLevel, studentContent);
 
         int nextAssistantRound = completedAssistantTurns + 1;
         boolean reachedMaxRounds = nextAssistantRound >= maxAssistantTurns;
+
+        // L3 当轮给出了完整答案，除非已触达最大轮次上限，否则不允许当轮直接标记 is_final=true 跳过学生重验
+        boolean allowFinishOnThisTurn = !"L3".equals(resolvedHelp) || reachedMaxRounds;
 
         TeachbackState evalTarget;
         if (reachedMaxRounds) {
@@ -58,7 +76,21 @@ public class TeachbackStateMachine {
             evalTarget = TeachbackState.ASK;
         }
 
-        return new TurnDecision(evalTarget, resolvedHelp, reachedMaxRounds, nextAssistantRound, maxAssistantTurns);
+        String recommendedQuestionType = recommendNextQuestionType(
+                resolvedHelp,
+                reverifyingAfterL3,
+                previousQuestionTypes
+        );
+
+        return new TurnDecision(
+                evalTarget,
+                resolvedHelp,
+                reachedMaxRounds,
+                allowFinishOnThisTurn,
+                recommendedQuestionType,
+                nextAssistantRound,
+                maxAssistantTurns
+        );
     }
 
     public TeachbackState afterTurnPersisted(boolean isFinal) {
@@ -66,7 +98,6 @@ public class TeachbackStateMachine {
     }
 
     private String resolveAutoHelpLevel(String lastHelp, String studentContent) {
-        // L3 完整讲解之后，下一轮必须回到 L0 让学生自己复述重新验证
         if ("L3".equalsIgnoreCase(lastHelp)) {
             return "L0";
         }
@@ -77,19 +108,40 @@ public class TeachbackStateMachine {
         if (!seemsStuck) {
             return "L0";
         }
-        if ("L1".equalsIgnoreCase(lastHelp)) {
-            return "L2";
-        }
-        if ("L2".equalsIgnoreCase(lastHelp)) {
+        if ("L1".equalsIgnoreCase(lastHelp) || "L2".equalsIgnoreCase(lastHelp)) {
             return "L2";
         }
         return "L1";
+    }
+
+    private String recommendNextQuestionType(
+            String resolvedHelp,
+            boolean reverifyingAfterL3,
+            List<String> previousQuestionTypes
+    ) {
+        if ("L1".equals(resolvedHelp) || "L2".equals(resolvedHelp)) {
+            return "HINT";
+        }
+        if ("L3".equals(resolvedHelp) || reverifyingAfterL3) {
+            return "EXPLAIN";
+        }
+        if (previousQuestionTypes == null || previousQuestionTypes.isEmpty()) {
+            return "BOUNDARY";
+        }
+        for (String candidate : SOCRATIC_PROGRESSION) {
+            if (!previousQuestionTypes.contains(candidate)) {
+                return candidate;
+            }
+        }
+        return "TRANSFER";
     }
 
     public record TurnDecision(
             TeachbackState promptStage,
             String targetHelpLevel,
             boolean forceFinal,
+            boolean allowFinishOnThisTurn,
+            String recommendedQuestionType,
             int currentTurnNumber,
             int maxTurns
     ) {

@@ -10,6 +10,7 @@ import com.retell.ai.port.AiPersistencePort;
 import com.retell.ai.prompt.PromptLoader;
 import com.retell.ai.prompt.PromptTemplate;
 import com.retell.ai.rag.CitationValidator;
+import com.retell.ai.rag.ContextWindowBuilder;
 import com.retell.ai.rag.EvidenceChunk;
 
 import java.util.ArrayList;
@@ -20,7 +21,9 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * 命题与诊断评分专家（QuizExpert，初赛 P0 真实上线，在线 deepseek-flash + JSON Schema 强校验）。
+ * 命题与诊断评分专家（QuizExpert，升级版）：
+ * - 接入 ContextWindowBuilder 阻断学生作答中的 </student_answer> 标签逃逸与注入索要满分指令；
+ * - 强制校准评分不变量（CORRECT/PARTIAL/INCORRECT/UNCERTAIN 与 score、error_type 的数学自洽性）。
  */
 public class QuizExpert {
 
@@ -31,15 +34,26 @@ public class QuizExpert {
     private final StructuredOutputExecutor structuredExecutor;
     private final PromptLoader promptLoader;
     private final CitationValidator citationValidator;
+    private final ContextWindowBuilder contextWindowBuilder;
 
     public QuizExpert(
             StructuredOutputExecutor structuredExecutor,
             PromptLoader promptLoader,
             CitationValidator citationValidator
     ) {
+        this(structuredExecutor, promptLoader, citationValidator, new ContextWindowBuilder());
+    }
+
+    public QuizExpert(
+            StructuredOutputExecutor structuredExecutor,
+            PromptLoader promptLoader,
+            CitationValidator citationValidator,
+            ContextWindowBuilder contextWindowBuilder
+    ) {
         this.structuredExecutor = structuredExecutor;
         this.promptLoader = promptLoader;
         this.citationValidator = citationValidator;
+        this.contextWindowBuilder = contextWindowBuilder;
     }
 
     @SuppressWarnings("unchecked")
@@ -60,14 +74,14 @@ public class QuizExpert {
                 Map.entry("mode", "GENERATE"),
                 Map.entry("session_id", sessionId),
                 Map.entry("knowledge_point_id", knowledgePointId),
-                Map.entry("knowledge_point_title", knowledgePointTitle),
+                Map.entry("knowledge_point_title", ContextWindowBuilder.sanitizeUntrustedText(knowledgePointTitle)),
                 Map.entry("count", String.valueOf(count)),
                 Map.entry("question_type", requestedType),
                 Map.entry("difficulty", difficulty),
                 Map.entry("question_json", "{}"),
                 Map.entry("student_answer", ""),
                 Map.entry("help_level", "L0"),
-                Map.entry("evidence_json", AiJson.stringify(evidence))
+                Map.entry("evidence_json", contextWindowBuilder.buildSafeEvidenceJson(evidence))
         ));
 
         LlmRequest request = LlmRequest.builder()
@@ -144,6 +158,8 @@ public class QuizExpert {
             List<EvidenceChunk> evidence
     ) {
         PromptTemplate template = promptLoader.load("quiz", "v1");
+        String safeAnswer = ContextWindowBuilder.sanitizeUntrustedText(studentAnswer);
+
         Map<String, Object> questionContext = new LinkedHashMap<>();
         questionContext.put("stem", question.stem());
         questionContext.put("options", question.options());
@@ -160,9 +176,9 @@ public class QuizExpert {
                 Map.entry("question_type", question.type()),
                 Map.entry("difficulty", question.difficulty()),
                 Map.entry("question_json", AiJson.stringify(questionContext)),
-                Map.entry("student_answer", studentAnswer),
+                Map.entry("student_answer", safeAnswer),
                 Map.entry("help_level", helpLevel),
-                Map.entry("evidence_json", AiJson.stringify(evidence))
+                Map.entry("evidence_json", contextWindowBuilder.buildSafeEvidenceJson(evidence))
         ));
 
         LlmRequest request = LlmRequest.builder()
@@ -185,7 +201,7 @@ public class QuizExpert {
                 .metadata(Map.of(
                         "mode", "GRADE",
                         "knowledge_point_id", question.knowledgePointId(),
-                        "student_answer", studentAnswer,
+                        "student_answer", safeAnswer,
                         "help_level", helpLevel
                 ))
                 .build();
@@ -194,31 +210,45 @@ public class QuizExpert {
                 structuredExecutor.executeAndValidate(request, "ai-attempt.json");
         Map<String, Object> data = out.data();
 
-        String result = String.valueOf(data.get("result"));
-        Double score;
-        if ("UNCERTAIN".equals(result)) {
-            // 接口规范 6.6：result=UNCERTAIN 时不强行给分数
-            score = null;
-        } else {
-            score = data.get("score") instanceof Number n ? n.doubleValue() : null;
-        }
-
+        String result = String.valueOf(data.get("result")).trim().toUpperCase();
+        Double rawScore = data.get("score") instanceof Number n ? n.doubleValue() : null;
+        Double normalizedScore = calibrateScore(result, rawScore);
         String feedback = String.valueOf(data.get("feedback"));
-        String errorType = normalizeErrorType(result, data.get("error_type"));
+        String errorType = calibrateErrorType(result, data.get("error_type"));
         List<Citation> citations = citationValidator.validateAndFilter(data.get("citations"), evidence);
 
-        return new GradeDraft(result, score, feedback, errorType, citations);
+        return new GradeDraft(result, normalizedScore, feedback, errorType, citations);
     }
 
-    private static String normalizeErrorType(String result, Object rawErrorType) {
-        if ("CORRECT".equals(result) || rawErrorType == null) {
+    private static Double calibrateScore(String result, Double rawScore) {
+        if ("UNCERTAIN".equals(result)) {
             return null;
         }
-        String s = String.valueOf(rawErrorType).trim().toUpperCase();
-        if (s.isEmpty() || "NULL".equals(s)) {
+        double val = rawScore != null ? rawScore : switch (result) {
+            case "CORRECT" -> 1.0;
+            case "PARTIAL" -> 0.6;
+            default -> 0.0;
+        };
+        val = Math.max(0.0, Math.min(1.0, val));
+        return switch (result) {
+            case "CORRECT" -> Math.max(0.85, val);
+            case "PARTIAL" -> Math.max(0.1, Math.min(0.95, val));
+            case "INCORRECT" -> Math.min(0.45, val);
+            default -> val;
+        };
+    }
+
+    private static String calibrateErrorType(String result, Object rawErrorType) {
+        if ("CORRECT".equals(result) || "UNCERTAIN".equals(result)) {
             return null;
         }
-        return ALLOWED_ERROR_TYPES.contains(s) ? s : "CONCEPT";
+        if (rawErrorType != null) {
+            String s = String.valueOf(rawErrorType).trim().toUpperCase();
+            if (ALLOWED_ERROR_TYPES.contains(s)) {
+                return s;
+            }
+        }
+        return "PARTIAL".equals(result) ? "PROCEDURE" : "CONCEPT";
     }
 
     public record QuestionDraft(

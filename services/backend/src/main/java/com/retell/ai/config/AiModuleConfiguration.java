@@ -1,6 +1,7 @@
 package com.retell.ai.config;
 
 import com.retell.ai.common.CurrentUserProvider;
+import com.retell.ai.common.IdempotencyExecutor;
 import com.retell.ai.common.SseStreamHelper;
 import com.retell.ai.common.UserRateLimiter;
 import com.retell.ai.common.json.AiJsonSchemaValidator;
@@ -26,7 +27,9 @@ import com.retell.ai.prompt.PromptLoader;
 import com.retell.ai.qa.QaService;
 import com.retell.ai.quiz.QuizService;
 import com.retell.ai.rag.CitationValidator;
+import com.retell.ai.rag.ContextWindowBuilder;
 import com.retell.ai.rag.DefaultRetrievalService;
+import com.retell.ai.rag.QueryEmbeddingPort;
 import com.retell.ai.rag.RetrievalService;
 import com.retell.ai.teachback.TeachbackService;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -98,12 +101,30 @@ public class AiModuleConfiguration {
     }
 
     @Bean
+    public ContextWindowBuilder contextWindowBuilder() {
+        return new ContextWindowBuilder();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public IdempotencyExecutor idempotencyExecutor() {
+        return new IdempotencyExecutor();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public QueryEmbeddingPort queryEmbeddingPort() {
+        return new QueryEmbeddingPort.DisabledQueryEmbeddingAdapter();
+    }
+
+    @Bean
     @ConditionalOnMissingBean
     public RetrievalService retrievalService(
             CourseAccessPort courseAccessPort,
-            AiPersistencePort persistencePort
+            AiPersistencePort persistencePort,
+            QueryEmbeddingPort queryEmbeddingPort
     ) {
-        return new DefaultRetrievalService(courseAccessPort, persistencePort);
+        return new DefaultRetrievalService(courseAccessPort, persistencePort, queryEmbeddingPort);
     }
 
     @Bean

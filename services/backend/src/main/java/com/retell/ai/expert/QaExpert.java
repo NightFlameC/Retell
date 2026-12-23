@@ -15,6 +15,7 @@ import com.retell.ai.gateway.ModelClass;
 import com.retell.ai.prompt.PromptLoader;
 import com.retell.ai.prompt.PromptTemplate;
 import com.retell.ai.rag.CitationValidator;
+import com.retell.ai.rag.ContextWindowBuilder;
 import com.retell.ai.rag.EvidenceChunk;
 
 import java.util.LinkedHashMap;
@@ -37,6 +38,7 @@ public class QaExpert {
     private final PromptLoader promptLoader;
     private final CitationValidator citationValidator;
     private final AiJsonSchemaValidator schemaValidator;
+    private final ContextWindowBuilder contextWindowBuilder;
 
     public QaExpert(
             LlmGateway llmGateway,
@@ -44,10 +46,21 @@ public class QaExpert {
             CitationValidator citationValidator,
             AiJsonSchemaValidator schemaValidator
     ) {
+        this(llmGateway, promptLoader, citationValidator, schemaValidator, new ContextWindowBuilder());
+    }
+
+    public QaExpert(
+            LlmGateway llmGateway,
+            PromptLoader promptLoader,
+            CitationValidator citationValidator,
+            AiJsonSchemaValidator schemaValidator,
+            ContextWindowBuilder contextWindowBuilder
+    ) {
         this.llmGateway = llmGateway;
         this.promptLoader = promptLoader;
         this.citationValidator = citationValidator;
         this.schemaValidator = schemaValidator;
+        this.contextWindowBuilder = contextWindowBuilder;
     }
 
     public void streamAnswer(
@@ -70,11 +83,12 @@ public class QaExpert {
         }
 
         PromptTemplate template = promptLoader.load("qa", "v1");
+        String safeQuestion = ContextWindowBuilder.sanitizeUntrustedText(input.question());
         String rendered = template.render(Map.of(
                 "session_id", input.sessionId(),
                 "knowledge_point_id", input.knowledgePointId() != null ? input.knowledgePointId() : "",
-                "question", input.question(),
-                "evidence_json", AiJson.stringify(input.evidence())
+                "question", safeQuestion,
+                "evidence_json", contextWindowBuilder.buildSafeEvidenceJson(input.evidence())
         ));
 
         LlmRequest request = LlmRequest.builder()
@@ -85,7 +99,7 @@ public class QaExpert {
                 .sessionId(input.sessionId())
                 .messages(List.of(
                         LlmMessage.system(rendered),
-                        LlmMessage.user(input.question())
+                        LlmMessage.user(safeQuestion)
                 ))
                 .evidence(input.evidence())
                 .responseSchema("ai-qa.json")
@@ -94,6 +108,7 @@ public class QaExpert {
                 .temperature(0.2)
                 .maxTokens(1024)
                 .requestId(input.requestId())
+                .metadata(Map.of("question", safeQuestion))
                 .build();
 
         DelimiterStreamExtractor extractor = new DelimiterStreamExtractor(onDelta);

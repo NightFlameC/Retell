@@ -145,13 +145,13 @@ public final class AiJson {
         for (RecordComponent comp : components) {
             try {
                 Object fieldVal = comp.getAccessor().invoke(record);
-                JsonInclude compInclude = comp.getAnnotation(JsonInclude.class);
+                JsonInclude compInclude = findAnnotation(clazz, comp, JsonInclude.class);
                 boolean fieldOmitNull = omitNull
                         || (compInclude != null && compInclude.value() == JsonInclude.Include.NON_NULL);
                 if (fieldVal == null && fieldOmitNull) {
                     continue;
                 }
-                JsonProperty prop = comp.getAnnotation(JsonProperty.class);
+                JsonProperty prop = findAnnotation(clazz, comp, JsonProperty.class);
                 String name = (prop != null && !prop.value().isBlank()) ? prop.value() : comp.getName();
                 if (!first) {
                     sb.append(',');
@@ -160,11 +160,31 @@ public final class AiJson {
                 writeString(sb, name);
                 sb.append(':');
                 writeValue(sb, fieldVal);
-            } catch ( ReflectiveOperationException e) {
+            } catch (ReflectiveOperationException e) {
                 throw new IllegalStateException("Failed to serialize record component " + comp.getName(), e);
             }
         }
         sb.append('}');
+    }
+
+    private static <A extends java.lang.annotation.Annotation> A findAnnotation(
+            Class<?> recordClass,
+            RecordComponent comp,
+            Class<A> annotationType
+    ) {
+        A ann = comp.getAnnotation(annotationType);
+        if (ann != null) {
+            return ann;
+        }
+        ann = comp.getAccessor().getAnnotation(annotationType);
+        if (ann != null) {
+            return ann;
+        }
+        try {
+            return recordClass.getDeclaredField(comp.getName()).getAnnotation(annotationType);
+        } catch (NoSuchFieldException ignored) {
+            return null;
+        }
     }
 
     private static void writeString(StringBuilder sb, String s) {

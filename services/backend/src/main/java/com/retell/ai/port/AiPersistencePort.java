@@ -25,6 +25,15 @@ public interface AiPersistencePort {
     // ---- knowledge_chunks（只读检索） ----
     List<EvidenceChunk> findChunksBySession(UUID userId, String sessionId);
 
+    default List<EvidenceChunk> searchChunksByVector(
+            UUID userId,
+            String sessionId,
+            List<Double> queryVector,
+            int topK
+    ) {
+        return List.of();
+    }
+
     // ---- teachback_sessions & teachback_turns ----
     void saveTeachbackSession(TeachbackSessionRecord session);
 
