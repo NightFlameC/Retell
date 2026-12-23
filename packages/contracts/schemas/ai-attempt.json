@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://retell.local/schemas/ai-attempt.json",
+  "title": "AiAttemptGradingOutput",
+  "description": "QuizExpert 作答评分结构化输出契约",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["result", "score", "feedback", "error_type", "citations"],
+  "properties": {
+    "result": {
+      "type": "string",
+      "enum": ["CORRECT", "PARTIAL", "INCORRECT", "UNCERTAIN"]
+    },
+    "score": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "0.0 ~ 1.0；当 result 为 UNCERTAIN 时必须为 null"
+    },
+    "feedback": {
+      "type": "string",
+      "minLength": 1
+    },
+    "error_type": {
+      "type": ["string", "null"],
+      "enum": ["PROCEDURE", "CONCEPT", "PREREQUISITE", "READING", "CALCULATION", "EXPRESSION", null]
+    },
+    "citations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["asset_id", "quote"],
+        "properties": {
+          "chunk_id": { "type": ["string", "null"] },
+          "asset_id": { "type": "string", "minLength": 1 },
+          "segment_id": { "type": ["string", "null"] },
+          "page": { "type": ["integer", "null"], "minimum": 1 },
+          "start_ms": { "type": ["integer", "null"], "minimum": 0 },
+          "end_ms": { "type": ["integer", "null"], "minimum": 0 },
+          "quote": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

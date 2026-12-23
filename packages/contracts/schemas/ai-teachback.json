@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://retell.local/schemas/ai-teachback.json",
+  "title": "AiTeachbackOutput",
+  "description": "TeachbackExpert 回讲轮次与结束总结结构化输出契约",
+  "oneOf": [
+    { "$ref": "#/$defs/turnOutput" },
+    { "$ref": "#/$defs/summaryOutput" }
+  ],
+  "$defs": {
+    "citation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asset_id", "quote"],
+      "properties": {
+        "chunk_id": { "type": ["string", "null"] },
+        "asset_id": { "type": "string", "minLength": 1 },
+        "segment_id": { "type": ["string", "null"] },
+        "page": { "type": ["integer", "null"], "minimum": 1 },
+        "start_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "end_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "quote": { "type": "string", "minLength": 1 }
+      }
+    },
+    "turnOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["content", "question_type", "help_level", "citations", "is_final"],
+      "properties": {
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "description": "小惑对学生的单轮追问或提示文本"
+        },
+        "question_type": {
+          "type": "string",
+          "enum": ["EXPLAIN", "HINT", "EXAMPLE", "BOUNDARY", "EVIDENCE", "CORRECT", "TRANSFER"]
+        },
+        "help_level": {
+          "type": "string",
+          "enum": ["L0", "L1", "L2", "L3"]
+        },
+        "citations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/citation" }
+        },
+        "is_final": {
+          "type": "boolean"
+        }
+      }
+    },
+    "summaryOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary", "strengths", "gaps", "next_actions"],
+      "properties": {
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "strengths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "gaps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "next_actions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "knowledge_point_id", "text"],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": ["REVIEW", "QUIZ", "RETEACH", "READ_EVIDENCE"]
+              },
+              "knowledge_point_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
