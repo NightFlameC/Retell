@@ -25,7 +25,7 @@ import java.util.function.Consumer;
  * - 设置 X-Accel-Buffering: no 防止 Nginx 代理缓冲
  * - 客户端断开时立即触发取消标记，终止上游模型流式扣费
  */
-public class SseStreamHelper {
+public class SseStreamHelper implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(SseStreamHelper.class);
 
@@ -42,6 +42,12 @@ public class SseStreamHelper {
     public SseStreamHelper(int timeoutSeconds, int heartbeatSeconds) {
         this.timeoutSeconds = Math.max(10, timeoutSeconds);
         this.heartbeatSeconds = Math.max(5, heartbeatSeconds);
+    }
+
+    @Override
+    public void close() {
+        heartbeatScheduler.shutdownNow();
+        streamExecutor.shutdownNow();
     }
 
     public SseEmitter startStream(

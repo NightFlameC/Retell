@@ -95,7 +95,7 @@ public class TeachbackExpert {
             Integer selfRating,
             List<EvidenceChunk> evidence
     ) {
-        PromptTemplate template = promptLoader.load("teachback", "v1");
+        PromptTemplate template = promptLoader.load("teachback");
         String safeEvidenceJson = contextWindowBuilder.buildSafeEvidenceJson(evidence);
         String ratingHint = (selfRating != null && selfRating >= 4)
                 ? "学生自评较高，首问请直接切入核心前提条件或反例边界检验是否存在‘以为懂了’的盲区。"
@@ -164,7 +164,7 @@ public class TeachbackExpert {
             Consumer<AiException> onError,
             BooleanSupplier isCancelled
     ) {
-        PromptTemplate template = promptLoader.load("teachback", "v1");
+        PromptTemplate template = promptLoader.load("teachback");
         TeachbackStateMachine.TurnDecision decision = input.decision();
         String safeStudentInput = ContextWindowBuilder.sanitizeUntrustedText(input.studentContent());
         String safeEvidenceJson = contextWindowBuilder.buildSafeEvidenceJson(input.evidence());
@@ -289,7 +289,7 @@ public class TeachbackExpert {
             List<AiPersistencePort.TeachbackTurnRecord> history,
             List<EvidenceChunk> evidence
     ) {
-        PromptTemplate template = promptLoader.load("teachback", "v1");
+        PromptTemplate template = promptLoader.load("teachback");
         List<Map<String, String>> historyLite = history.stream()
                 .map(t -> Map.of(
                         "role", t.role(),

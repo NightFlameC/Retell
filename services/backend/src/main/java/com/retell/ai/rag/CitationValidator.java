@@ -46,10 +46,9 @@ public class CitationValidator {
 
             String quote = asNullableString(m.get("quote"));
             if (quote == null || quote.isBlank()) {
-                quote = matched.content().length() > 40
-                        ? matched.content().substring(0, 40) + "……"
-                        : matched.content();
+                quote = matched.content();
             }
+            quote = normalizeCompactQuote(quote, 140);
 
             Citation normalized = new Citation(
                     matched.chunkId(),
@@ -98,6 +97,14 @@ public class CitationValidator {
             }
         }
         return null;
+    }
+
+    private static String normalizeCompactQuote(String raw, int maxLen) {
+        String collapsed = raw.replaceAll("\\s+", " ").trim();
+        if (collapsed.length() <= maxLen) {
+            return collapsed;
+        }
+        return collapsed.substring(0, maxLen) + "……";
     }
 
     private static String asNullableString(Object val) {

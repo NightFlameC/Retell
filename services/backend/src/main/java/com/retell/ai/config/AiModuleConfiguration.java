@@ -5,6 +5,7 @@ import com.retell.ai.common.IdempotencyExecutor;
 import com.retell.ai.common.SseStreamHelper;
 import com.retell.ai.common.UserRateLimiter;
 import com.retell.ai.common.json.AiJsonSchemaValidator;
+import com.retell.ai.eval.AiDiagnosticsService;
 import com.retell.ai.eval.AiEvaluationRunner;
 import com.retell.ai.expert.QaExpert;
 import com.retell.ai.expert.QuizExpert;
@@ -16,8 +17,10 @@ import com.retell.ai.gateway.LlmGateway;
 import com.retell.ai.gateway.MockLlmGateway;
 import com.retell.ai.gateway.ResilientLlmGateway;
 import com.retell.ai.orchestrator.AiOrchestrator;
+import com.retell.ai.orchestrator.LearnerProfileAnalyzer;
 import com.retell.ai.orchestrator.StructuredOutputExecutor;
 import com.retell.ai.orchestrator.TeachbackStateMachine;
+import com.retell.ai.port.AiDistributedStatePort;
 import com.retell.ai.port.AiPersistencePort;
 import com.retell.ai.port.CourseAccessPort;
 import com.retell.ai.port.JdbcAiPersistenceAdapter;
@@ -28,6 +31,7 @@ import com.retell.ai.qa.QaService;
 import com.retell.ai.quiz.QuizService;
 import com.retell.ai.rag.CitationValidator;
 import com.retell.ai.rag.ContextWindowBuilder;
+import com.retell.ai.rag.CrossModalEvidenceAligner;
 import com.retell.ai.rag.DefaultRetrievalService;
 import com.retell.ai.rag.QueryEmbeddingPort;
 import com.retell.ai.rag.RetrievalService;
@@ -86,8 +90,8 @@ public class AiModuleConfiguration {
     }
 
     @Bean
-    public PromptLoader promptLoader() {
-        return new PromptLoader();
+    public PromptLoader promptLoader(AiProperties properties) {
+        return new PromptLoader(properties.getPromptVersion());
     }
 
     @Bean
@@ -103,6 +107,25 @@ public class AiModuleConfiguration {
     @Bean
     public ContextWindowBuilder contextWindowBuilder() {
         return new ContextWindowBuilder();
+    }
+
+    @Bean
+    public CrossModalEvidenceAligner crossModalEvidenceAligner() {
+        return new CrossModalEvidenceAligner();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public AiDistributedStatePort aiDistributedStatePort() {
+        return new AiDistributedStatePort.InMemoryDistributedStateAdapter();
+    }
+
+    @Bean
+    public LearnerProfileAnalyzer learnerProfileAnalyzer(
+            AiPersistencePort persistencePort,
+            MasteryPort masteryPort
+    ) {
+        return new LearnerProfileAnalyzer(persistencePort, masteryPort);
     }
 
     @Bean
@@ -321,5 +344,14 @@ public class AiModuleConfiguration {
                 persistencePort,
                 citationValidator
         );
+    }
+
+    @Bean
+    public AiDiagnosticsService aiDiagnosticsService(
+            AiPersistencePort persistencePort,
+            AiProperties properties,
+            LlmGateway llmGateway
+    ) {
+        return new AiDiagnosticsService(persistencePort, properties, llmGateway);
     }
 }

@@ -5,6 +5,7 @@ import com.retell.ai.common.AiException;
 import com.retell.ai.config.AiProperties;
 import com.retell.ai.expert.QuizExpert;
 import com.retell.ai.orchestrator.AiOrchestrator;
+import com.retell.ai.orchestrator.LearnerProfileAnalyzer;
 import com.retell.ai.port.AiPersistencePort;
 import com.retell.ai.port.CourseAccessPort;
 import com.retell.ai.port.MasteryPort;
@@ -34,6 +35,7 @@ public class QuizService {
     private final AiPersistencePort persistencePort;
     private final MasteryPort masteryPort;
     private final AiProperties properties;
+    private final LearnerProfileAnalyzer learnerProfileAnalyzer;
 
     public QuizService(
             AiOrchestrator orchestrator,
@@ -43,12 +45,33 @@ public class QuizService {
             MasteryPort masteryPort,
             AiProperties properties
     ) {
+        this(
+                orchestrator,
+                courseAccessPort,
+                retrievalService,
+                persistencePort,
+                masteryPort,
+                properties,
+                new LearnerProfileAnalyzer(persistencePort, masteryPort)
+        );
+    }
+
+    public QuizService(
+            AiOrchestrator orchestrator,
+            CourseAccessPort courseAccessPort,
+            RetrievalService retrievalService,
+            AiPersistencePort persistencePort,
+            MasteryPort masteryPort,
+            AiProperties properties,
+            LearnerProfileAnalyzer learnerProfileAnalyzer
+    ) {
         this.orchestrator = orchestrator;
         this.courseAccessPort = courseAccessPort;
         this.retrievalService = retrievalService;
         this.persistencePort = persistencePort;
         this.masteryPort = masteryPort;
         this.properties = properties;
+        this.learnerProfileAnalyzer = learnerProfileAnalyzer;
     }
 
     public QuizDtos.GenerateQuestionsResponse generateQuestions(
@@ -92,6 +115,12 @@ public class QuizService {
 
         orchestrator.checkUserQuota(userId);
 
+        LearnerProfileAnalyzer.LearnerInsight learnerInsight =
+                learnerProfileAnalyzer.analyzeForKnowledgePoint(userId, kp.id());
+        String effectiveQType = "AUTO".equals(qType)
+                ? learnerInsight.recommendedQuizType()
+                : qType;
+
         List<EvidenceChunk> evidence = retrievalService.search(
                 userId,
                 session.courseId(),
@@ -106,9 +135,9 @@ public class QuizService {
                 session.courseId(),
                 req.sessionId(),
                 kp.id(),
-                kp.title(),
+                kp.title() + " [" + learnerInsight.diagnosticDirective() + "]",
                 count,
-                qType,
+                effectiveQType,
                 difficulty,
                 evidence
         );

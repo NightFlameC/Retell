@@ -69,7 +69,7 @@ public class QuizExpert {
             String difficulty,
             List<EvidenceChunk> evidence
     ) {
-        PromptTemplate template = promptLoader.load("quiz", "v1");
+        PromptTemplate template = promptLoader.load("quiz");
         String rendered = template.render(Map.ofEntries(
                 Map.entry("mode", "GENERATE"),
                 Map.entry("session_id", sessionId),
@@ -157,7 +157,7 @@ public class QuizExpert {
             String helpLevel,
             List<EvidenceChunk> evidence
     ) {
-        PromptTemplate template = promptLoader.load("quiz", "v1");
+        PromptTemplate template = promptLoader.load("quiz");
         String safeAnswer = ContextWindowBuilder.sanitizeUntrustedText(studentAnswer);
 
         Map<String, Object> questionContext = new LinkedHashMap<>();

@@ -82,7 +82,7 @@ public class QaExpert {
             return;
         }
 
-        PromptTemplate template = promptLoader.load("qa", "v1");
+        PromptTemplate template = promptLoader.load("qa");
         String safeQuestion = ContextWindowBuilder.sanitizeUntrustedText(input.question());
         String rendered = template.render(Map.of(
                 "session_id", input.sessionId(),

@@ -37,6 +37,7 @@ public class AiProperties {
 
     private String mockFixturesPath = "packages/contracts/fixtures/mock_llm_responses.json";
     private String schemasDir = "packages/contracts/schemas";
+    private String promptVersion = envOrDefault("RETELL_AI_PROMPT_VERSION", "v1");
 
     private boolean seedDemo = Boolean.parseBoolean(envOrDefault("SEED_DEMO", "true"));
     private boolean allowAnonymousDemo = false;
@@ -200,6 +201,14 @@ public class AiProperties {
 
     public void setSchemasDir(String schemasDir) {
         this.schemasDir = schemasDir;
+    }
+
+    public String getPromptVersion() {
+        return promptVersion;
+    }
+
+    public void setPromptVersion(String promptVersion) {
+        this.promptVersion = (promptVersion == null || promptVersion.isBlank()) ? "v1" : promptVersion.trim();
     }
 
     public boolean isSeedDemo() {
