@@ -1,0 +1,11 @@
+{
+  "id": "11111111-1111-4111-8111-111111111111",
+  "sessionId": "00000000-0000-4000-8000-000000000201",
+  "kind": "AUDIO",
+  "filename": "demo_tone.wav",
+  "contentType": "audio/wav",
+  "sizeBytes": 64044,
+  "status": "UPLOADED",
+  "createdAt": "2026-12-26T04:00:00Z",
+  "updatedAt": "2026-12-26T04:00:00Z"
+}

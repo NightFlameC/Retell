@@ -1,0 +1,39 @@
+# Local secrets and environment
+.env
+.env.*
+!.env.example
+
+# Local toolchains, caches and runtime data
+.tools/
+.cache/
+.tmp/
+data/local/
+logs/
+
+# Java / Maven
+services/backend/target/
+*.class
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+services/worker/.venv/
+services/worker/.coverage
+
+# Node / Vite
+node_modules/
+apps/web/dist/
+*.tsbuildinfo
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Never commit real recordings, credentials or private keys
+*.pem
+*.key
+*.p12
+data/private/
