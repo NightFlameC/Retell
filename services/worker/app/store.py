@@ -11,6 +11,10 @@ from .config import Settings
 from .fixture import Chunk, Segment
 
 
+class LeaseLost(RuntimeError):
+    """The Worker no longer owns the lease and must not touch derived rows."""
+
+
 @dataclass(frozen=True)
 class ClaimedJob:
     id: UUID
@@ -86,9 +90,21 @@ class PostgresStore:
         with psycopg.connect(self.db_url, autocommit=True) as conn:
             return conn.execute(query, (lease_seconds, progress, job_id, lease_token)).rowcount == 1
 
-    def write_outputs(self, job_id: UUID, asset_id: UUID, segments: list[Segment], chunks: list[Chunk]) -> None:
+    def write_outputs(self, job_id: UUID, lease_token: UUID, asset_id: UUID,
+                      segments: list[Segment], chunks: list[Chunk]) -> None:
+        """Write outputs only while the same RUNNING attempt still owns the row lock.
+
+        Checking the lease in the same transaction as the delete/insert closes the race where a
+        stale Worker wakes after a new Worker reclaimed the job and overwrites its fresh output.
+        """
         with psycopg.connect(self.db_url) as conn:
             with conn.transaction():
+                owner = conn.execute(
+                    "SELECT status::text, lease_token FROM analysis_jobs WHERE id = %s FOR UPDATE",
+                    (job_id,),
+                ).fetchone()
+                if owner is None or owner[0] != "RUNNING" or owner[1] != lease_token:
+                    raise LeaseLost("lease no longer owned")
                 conn.execute("DELETE FROM transcript_segments WHERE job_id = %s", (job_id,))
                 conn.execute("DELETE FROM knowledge_chunks WHERE job_id = %s", (job_id,))
                 with conn.cursor() as cursor:

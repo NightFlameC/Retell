@@ -1,6 +1,7 @@
 package com.retell.course;
 
 import com.retell.common.ApiException;
+import com.retell.common.AfterCommit;
 import com.retell.file.AssetRepository;
 import com.retell.file.StorageService;
 import org.springframework.stereotype.Service;
@@ -68,7 +69,7 @@ public class CourseService {
         List<String> keys = assets.findObjectKeysByCourseId(course.id);
         courses.delete(course);
         courses.flush();
-        keys.forEach(storage::deleteObjectBestEffort);
+        AfterCommit.run(() -> keys.forEach(storage::deleteObjectBestEffort));
     }
 
     private static String normalizeText(String value, int max) {

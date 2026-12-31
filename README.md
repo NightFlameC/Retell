@@ -151,7 +151,7 @@ Retell/
 
 ```powershell
 cd services/backend; .\mvnw.cmd test    # 6 个单元测试通过
-cd services/worker;  python -m pytest -q # 4 个单元测试通过
+cd services/worker;  python -m pytest -q # 5 个单元测试通过
 cd apps/web;         pnpm build          # TypeScript + Vite 生产构建通过
 # 准备好本地/Compose 服务后：
 python scripts/smoke.py                  # HTTP 端到端冒烟

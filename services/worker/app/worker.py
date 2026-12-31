@@ -6,7 +6,7 @@ from typing import Protocol
 
 from .config import Settings
 from .fixture import Chunk, Segment, build_chunks, build_segments
-from .store import AssetRef, ClaimedJob
+from .store import AssetRef, ClaimedJob, LeaseLost
 
 log = logging.getLogger("retell.worker")
 
@@ -15,7 +15,7 @@ class JobStore(Protocol):
     def claim_next(self, lease_owner: str, lease_seconds: int) -> ClaimedJob | None: ...
     def inputs(self, job_id) -> list[AssetRef]: ...
     def heartbeat(self, job_id, lease_token, lease_seconds: int, progress: int) -> bool: ...
-    def write_outputs(self, job_id, asset_id, segments: list[Segment], chunks: list[Chunk]) -> None: ...
+    def write_outputs(self, job_id, lease_token, asset_id, segments: list[Segment], chunks: list[Chunk]) -> None: ...
 
 
 class ObjectReader(Protocol):
@@ -25,10 +25,6 @@ class ObjectReader(Protocol):
 class Notifier(Protocol):
     def complete(self, job_id, lease_token, attempt_count: int) -> None: ...
     def fail(self, job_id, lease_token, attempt_count: int, retryable: bool, code: str, message: str) -> None: ...
-
-
-class LeaseLost(RuntimeError):
-    pass
 
 
 def process_one(job: ClaimedJob, settings: Settings, store: JobStore, reader: ObjectReader,
@@ -69,7 +65,7 @@ def process_one(job: ClaimedJob, settings: Settings, store: JobStore, reader: Ob
         progress[0] = 70
         if lost.is_set():
             raise LeaseLost()
-        store.write_outputs(job.id, first_asset, segments, chunks)
+        store.write_outputs(job.id, job.lease_token, first_asset, segments, chunks)
         written = True
         progress[0] = 95
         if lost.is_set():
@@ -101,9 +97,25 @@ def process_one(job: ClaimedJob, settings: Settings, store: JobStore, reader: Ob
 
 
 def run_forever(settings: Settings, store: JobStore, reader: ObjectReader, notifier: Notifier) -> None:
+    failures = 0
     while True:
-        job = store.claim_next(settings.lease_owner, settings.lease_seconds)
+        try:
+            job = store.claim_next(settings.lease_owner, settings.lease_seconds)
+        except Exception as exc:
+            failures += 1
+            delay = min(30.0, settings.poll_seconds * (2 ** min(failures, 6)))
+            log.warning("claim unavailable class=%s retry_in=%.1fs", exc.__class__.__name__, delay)
+            threading.Event().wait(delay)
+            continue
         if job is None:
+            failures = 0
             threading.Event().wait(settings.poll_seconds)
             continue
-        process_one(job, settings, store, reader, notifier)
+        failures = 0
+        try:
+            process_one(job, settings, store, reader, notifier)
+        except Exception as exc:
+            # process_one normally contains its own failures; this is the last line of defence
+            # so a transient bug does not permanently kill the queue consumer.
+            log.warning("unexpected processing error class=%s job=%s", exc.__class__.__name__, job.id)
+            threading.Event().wait(settings.poll_seconds)

@@ -49,7 +49,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (!response.ok) {
     const error = payload?.error
-    if (response.status === 401 && !path.startsWith('/auth/')) setToken(null)
+    if (response.status === 401 && !path.startsWith('/auth/')) {
+      setToken(null)
+      window.dispatchEvent(new Event('retell:unauthorized'))
+    }
     throw new ApiError(error?.message || '请求失败，请稍后重试', response.status, error?.code, error?.requestId)
   }
   return payload?.data as T

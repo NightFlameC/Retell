@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from app.config import Settings
 from app.fixture import build_chunks, build_segments
-from app.store import AssetRef, ClaimedJob
+from app.store import AssetRef, ClaimedJob, LeaseLost
 from app.worker import process_one
 
 
@@ -35,8 +35,8 @@ class FakeStore:
     def heartbeat(self, job_id, lease_token, lease_seconds, progress):
         return self.alive
 
-    def write_outputs(self, job_id, asset_id, segments, chunks):
-        self.written = (job_id, asset_id, segments, chunks)
+    def write_outputs(self, job_id, lease_token, asset_id, segments, chunks):
+        self.written = (job_id, lease_token, asset_id, segments, chunks)
 
 
 class FakeReader:
@@ -80,7 +80,8 @@ def test_processing_writes_intermediate_rows_then_calls_complete():
     assert process_one(job, settings(), store, reader, notifier) is True
     assert reader.keys == ["users/test.mp3"]
     assert store.written is not None and store.written[0] == job.id
-    assert len(store.written[2]) == 4 and len(store.written[3]) == 3
+    assert store.written[1] == job.lease_token
+    assert len(store.written[3]) == 4 and len(store.written[4]) == 3
     assert notifier.completed == [(job.id, job.lease_token, 1)]
     assert notifier.failed == []
 
@@ -100,4 +101,16 @@ def test_lost_lease_stops_without_calling_backend():
     store.alive = False
     assert process_one(job, settings(), store, FakeReader(), notifier) is False
     assert store.written is None
+    assert notifier.completed == [] and notifier.failed == []
+
+
+def test_lease_lost_during_output_write_does_not_report_terminal_state():
+    job = ClaimedJob(uuid4(), uuid4(), 1, uuid4())
+    store, notifier = FakeStore(), FakeNotifier()
+
+    def reject(*args, **kwargs):
+        raise LeaseLost("reclaimed by another worker")
+
+    store.write_outputs = reject
+    assert process_one(job, settings(), store, FakeReader(), notifier) is False
     assert notifier.completed == [] and notifier.failed == []

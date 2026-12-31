@@ -2,6 +2,7 @@ package com.retell.file;
 
 import com.retell.analysis.AnalysisJobAssetRepository;
 import com.retell.common.ApiException;
+import com.retell.common.AfterCommit;
 import com.retell.config.RetellProperties;
 import com.retell.course.LearningSession;
 import com.retell.course.SessionService;
@@ -114,7 +115,7 @@ public class AssetService {
         }
         String key = asset.objectKey;
         assets.delete(asset);
-        storage.deleteObjectBestEffort(key);
+        AfterCommit.run(() -> storage.deleteObjectBestEffort(key));
     }
 
     private static String cleanFilename(String name) {

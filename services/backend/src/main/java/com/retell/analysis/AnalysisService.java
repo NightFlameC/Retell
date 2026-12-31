@@ -173,6 +173,7 @@ public class AnalysisService {
         job.leaseExpiresAt = null;
         if (retryable && job.attemptCount < job.maxAttempts) {
             job.status = JobStatus.PENDING;
+            job.progress = 0;
         } else {
             job.status = JobStatus.FAILED;
             job.finishedAt = now;

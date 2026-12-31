@@ -1,6 +1,6 @@
 # 验证结果、证据与边界
 
-验证日期：2026-12-26（Asia/Shanghai）。
+初轮验证日期：2026-12-26；代码完善复验日期：2026-12-31（Asia/Shanghai）。
 
 ## 本机验证环境
 
@@ -16,7 +16,7 @@
 | 检查 | 结果 |
 |---|---|
 | `services/backend`：JUnit：`JwtServiceTest`、`WorkerGuardTest`、`MockLlmGatewayTest` | 6 tests，0 failures，0 errors |
-| `services/worker`：pytest：fixture 顺序/边界、完成路径、存储错误回报、丢失租约停止 | 4 passed |
+| `services/worker`：pytest：fixture 顺序/边界、完成路径、存储错误回报、丢失租约停止、写结果时租约丢失 | 5 passed |
 | `apps/web`：`tsc -b && vite build` | 通过，49 modules transformed |
 | OpenAPI 3.1 静态校验 | 20 paths、25 schemas，通过 |
 | Docker Compose / GitHub Actions YAML 解析 | 通过；Compose 未实际启动 |
@@ -47,6 +47,13 @@
 - 达到 maxAttempts=3 的可重试失败 → 后端写 `FAILED` 并保存错误码。
 - 过期且已耗尽尝试的 RUNNING → 后台清扫写 `FAILED` / `LEASE_EXPIRED`。
 - 另做手工验证：将任务置为过期 RUNNING（attempt=1、旧令牌、进度 42），启动 Worker 后它重新领取，终态 `SUCCEEDED`，`attemptCount=2`、progress=100。
+
+## 第二轮代码完善（12-31）
+
+- Worker 写转写/切片前在同一个数据库事务中锁定任务行并再次比对 `RUNNING` 与 `lease_token`；旧 Worker 在新 Worker 重领后无法覆盖新结果。
+- Worker 主循环对临时数据库领取错误做指数退避，不再因一次瞬时连接错误永久退出；重试中的任务进度归零。
+- 课程/课次/素材删除后的对象存储清理改到数据库事务提交之后，避免数据库回滚时已误删对象。
+- Web 收到 401 时清理令牌并回到登录状态；清除一个未使用的变量。
 
 ## 界面上真实看到的内容
 

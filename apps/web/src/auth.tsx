@@ -27,6 +27,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }).finally(() => setReady(true))
   }, [])
 
+  useEffect(() => {
+    const onUnauthorized = () => setUser(null)
+    window.addEventListener('retell:unauthorized', onUnauthorized)
+    return () => window.removeEventListener('retell:unauthorized', onUnauthorized)
+  }, [])
+
   const value = useMemo<AuthValue>(() => ({
     user,
     ready,

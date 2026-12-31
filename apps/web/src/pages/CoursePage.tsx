@@ -1,12 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import { api, errorMessage } from '../api'
 import type { Course, Session } from '../types'
 import { formatDate } from '../format'
 
 export default function CoursePage() {
   const { courseId = '' } = useParams()
-  const navigate = useNavigate()
   const [course, setCourse] = useState<Course | null>(null)
   const [sessions, setSessions] = useState<Session[] | null>(null)
   const [error, setError] = useState('')

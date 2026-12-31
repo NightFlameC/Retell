@@ -1,6 +1,7 @@
 package com.retell.course;
 
 import com.retell.common.ApiException;
+import com.retell.common.AfterCommit;
 import com.retell.file.AssetRepository;
 import com.retell.file.StorageService;
 import org.springframework.stereotype.Service;
@@ -77,7 +78,7 @@ public class SessionService {
         List<String> keys = assets.findObjectKeysBySessionId(session.id);
         sessions.delete(session);
         sessions.flush();
-        keys.forEach(storage::deleteObjectBestEffort);
+        AfterCommit.run(() -> keys.forEach(storage::deleteObjectBestEffort));
     }
 
     private static String clean(String value, int max) {
