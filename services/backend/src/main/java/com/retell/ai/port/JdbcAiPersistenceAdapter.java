@@ -49,6 +49,48 @@ public class JdbcAiPersistenceAdapter implements AiPersistencePort {
     }
 
     @Override
+    public List<EvidenceChunk> searchChunksByVector(
+            UUID userId,
+            String sessionId,
+            List<Double> queryVector,
+            int topK
+    ) {
+        if (queryVector == null || queryVector.isEmpty()) {
+            return List.of();
+        }
+        StringBuilder vecLiteral = new StringBuilder("[");
+        for (int i = 0; i < queryVector.size(); i++) {
+            if (i > 0) {
+                vecLiteral.append(',');
+            }
+            vecLiteral.append(queryVector.get(i));
+        }
+        vecLiteral.append(']');
+
+        String sql = """
+                SELECT kc.id, kc.content, kc.asset_id, kc.segment_id, kc.page, kc.start_ms, kc.end_ms,
+                       (1.0 - (kc.embedding <=> ?::vector)) AS sim_score
+                FROM knowledge_chunks kc
+                JOIN sessions s ON s.id = kc.session_id
+                JOIN courses c ON c.id = s.course_id
+                WHERE kc.session_id::text = ? AND c.user_id = ? AND kc.embedding IS NOT NULL
+                ORDER BY kc.embedding <=> ?::vector ASC
+                LIMIT ?
+                """;
+        String vec = vecLiteral.toString();
+        return jdbc.query(sql, (rs, rowNum) -> new EvidenceChunk(
+                rs.getString("id"),
+                rs.getString("content"),
+                rs.getString("asset_id"),
+                rs.getString("segment_id"),
+                rs.getObject("page") != null ? rs.getInt("page") : null,
+                rs.getObject("start_ms") != null ? rs.getLong("start_ms") : null,
+                rs.getObject("end_ms") != null ? rs.getLong("end_ms") : null,
+                rs.getDouble("sim_score")
+        ), vec, sessionId, userId, vec, Math.max(1, topK));
+    }
+
+    @Override
     public void saveTeachbackSession(TeachbackSessionRecord s) {
         String summaryJson = s.summaryPayload() != null ? AiJson.stringify(s.summaryPayload()) : null;
         String sql = """

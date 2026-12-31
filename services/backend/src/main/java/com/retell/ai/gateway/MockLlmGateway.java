@@ -1,6 +1,5 @@
 package com.retell.ai.gateway;
 
-import com.retell.ai.common.Citation;
 import com.retell.ai.common.LlmUsage;
 import com.retell.ai.common.json.AiJson;
 import com.retell.ai.config.AiProperties;
@@ -16,9 +15,11 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 确定性 Mock 模型网关（LLM_MODE=mock 或 live 故障自动降级时使用）。
- * 优先读取 packages/contracts/fixtures/mock_llm_responses.json（若 D 已放置），
- * 否则使用与接口规范示例完全对齐的内置确定性响应，确保单测与离线演示零外部依赖。
+ * 情境感知型确定性 Mock 模型网关（LLM_MODE=mock 或 live 故障自动降级时使用）。
+ * 支持：
+ * - QA 按实际检索到的课堂片段主题（负号冲突、前提条件、几何意义与尖点反例）动态生成针对性解答与精确引用；
+ * - Teachback 首问随学生自评（self_rating）切换温和引导/反例挑战，多轮对话随 recommended_question_type 动态切换苏格拉底追问维度；
+ * - Quiz 覆盖同构题、迁移题以及 CORRECT / PARTIAL / INCORRECT / UNCERTAIN 四种完整判分分支。
  */
 public class MockLlmGateway implements LlmGateway {
 
@@ -85,7 +86,6 @@ public class MockLlmGateway implements LlmGateway {
         ));
     }
 
-    @SuppressWarnings("unchecked")
     private String buildMockOutput(LlmRequest request, boolean streaming) {
         String expert = request.expert() == null ? "qa" : request.expert().toLowerCase();
         String mode = request.metadata().getOrDefault("mode", "").toUpperCase();
@@ -103,7 +103,7 @@ public class MockLlmGateway implements LlmGateway {
             case "teachback" -> buildTeachbackMock(request, mode, validCitations, streaming);
             case "quiz" -> buildQuizMock(request, mode, validCitations);
             case "recap" -> buildRecapMock(request, validCitations);
-            case "review" -> buildReviewMock(request);
+            case "review" -> buildReviewMock();
             default -> "{\"content\":\"Mock response\"}";
         };
     }
@@ -118,8 +118,19 @@ public class MockLlmGateway implements LlmGateway {
                     + AiJson.stringify(meta);
         }
 
-        String text = "根据课堂录音与讲义记录，老师在推导辅助函数 φ(x) 时专门指出 PPT 第 8 页漏写了一个负号："
-                + "只有写成减号才能保证端点 φ(a)=φ(b)=0，进而满足罗尔定理的前提条件。";
+        String topContent = request.evidence().get(0).content();
+        String text;
+        if (topContent.contains("负号") || topContent.contains("罗尔定理")) {
+            text = "根据课堂第 23 分钟的录音与讲义对照，老师专门提醒 PPT 第 8 页的辅助函数推导漏写了一个负号："
+                    + "必须写成 φ(x) = f(x) - f(a) - [(f(b)-f(a))/(b-a)](x-a)，才能满足端点 φ(a)=φ(b)=0 从而套用罗尔定理。";
+        } else if (topContent.contains("几何意义") || topContent.contains("割线")) {
+            text = "根据课堂讲义第 6 页，拉格朗日中值定理的几何意义是：连续光滑曲线在端点连成的割线 AB，至少在开区间内存在一处切线与之平行；"
+                    + "若出现端点跳跃间断或内部尖点（如 |x|），则该平行切线可能不存在。";
+        } else {
+            text = "根据课堂讲义第 5 页记录，拉格朗日中值定理必须同时满足两项条件："
+                    + "（1）函数在闭区间 [a,b] 上连续；（2）在开区间 (a,b) 内可导。满足后至少存在一点 ξ ∈ (a,b) 使 f'(ξ) = (f(b)-f(a))/(b-a)。";
+        }
+
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("unsupported", false);
         meta.put("citations", citations);
@@ -135,11 +146,16 @@ public class MockLlmGateway implements LlmGateway {
         String kpId = request.metadata().getOrDefault("knowledge_point_id", "kp-1");
         String kpTitle = request.metadata().getOrDefault("knowledge_point_title", "拉格朗日中值定理");
         String helpLevel = request.metadata().getOrDefault("target_help_level", "L0");
+        String recQType = request.metadata().getOrDefault("recommended_question_type", "BOUNDARY");
+        int selfRating = parseIntSafe(request.metadata().getOrDefault("self_rating", "3"), 3);
         boolean forceFinal = "true".equalsIgnoreCase(request.metadata().getOrDefault("force_final", "false"));
 
         if ("FIRST_TURN".equals(mode)) {
+            String firstQuestion = selfRating >= 4
+                    ? "你对「" + kpTitle + "」挺有把握的！那我直接考个边界情况：为什么连续性必须要求在“闭区间 [a,b]”，而可导性却只要求在“开区间 (a,b)”？"
+                    : "没关系，我们先从直观开始：你能先用自己的话说说，「" + kpTitle + "」需要满足哪两个基本条件吗？";
             Map<String, Object> obj = new LinkedHashMap<>();
-            obj.put("content", "我想听你先用自己的话讲讲，「" + kpTitle + "」为什么必须同时满足“闭区间连续”和“开区间可导”这两个条件？");
+            obj.put("content", firstQuestion);
             obj.put("question_type", "EXPLAIN");
             obj.put("help_level", "L0");
             obj.put("citations", List.of());
@@ -160,18 +176,32 @@ public class MockLlmGateway implements LlmGateway {
             return AiJson.stringify(summary);
         }
 
-        // TURN 模式
-        String replyText = switch (helpLevel) {
-            case "L1" -> "你的思路方向对了！不过再想一想：如果函数只在开区间 (a,b) 连续，而在端点 x=a 处发生跳跃间断，割线斜率和切线斜率会出现什么情况？";
-            case "L2" -> "关键一步在于：证明时我们要在闭区间 [a,b] 上对辅助函数 φ(x) 用极值定理（最值定理），如果端点不连续就无法保证极值在内部取到。结合这个线索，你能把最后一步串起来吗？";
-            case "L3" -> "完整来看：闭区间 [a,b] 连续是为了保证辅助函数在 [a,b] 上必有最大值与最小值；开区间 (a,b) 可导是为了在内部极值点处用费马引理得到导数为零。现在请你用自己的话复述一下：为什么开区间端点本身不需要可导？";
-            default -> "你说到了连续性的作用，那如果把“开区间 (a,b) 可导”减弱成“只有个别点不可导（比如带有尖点）”，结论还一定成立吗？能举个例子吗？";
-        };
-        String questionType = switch (helpLevel) {
-            case "L1", "L2" -> "HINT";
-            case "L3" -> "EXPLAIN";
-            default -> "BOUNDARY";
-        };
+        // TURN 模式：根据帮助级别与苏格拉底推荐追问类型动态响应
+        String replyText;
+        String questionType;
+        switch (helpLevel) {
+            case "L1" -> {
+                replyText = "你的思路方向对了！不过再想一想：如果函数只在开区间 (a,b) 连续，而在端点 x=a 处发生跳跃间断，割线斜率和切线斜率会出现什么情况？";
+                questionType = "HINT";
+            }
+            case "L2" -> {
+                replyText = "关键一步在于：证明时我们要在闭区间 [a,b] 上对辅助函数 φ(x) 用极值定理（最值定理），如果端点不连续就无法保证极值存在。结合这个线索，你能把最后一步串起来吗？";
+                questionType = "HINT";
+            }
+            case "L3" -> {
+                replyText = "完整来看：闭区间 [a,b] 连续是为了保证辅助函数在 [a,b] 上必有最大值与最小值；开区间 (a,b) 可导是为了在内部极值点处用费马引理得到导数为零。现在请你用自己的话复述验证一下：为什么端点本身不需要可导？";
+                questionType = "EXPLAIN";
+            }
+            default -> {
+                questionType = recQType;
+                replyText = switch (recQType) {
+                    case "EXAMPLE" -> "讲得不错！那你能举一个“闭区间连续、但开区间内某一点不可导”导致定理失效的具体函数反例吗？";
+                    case "EVIDENCE" -> "回到这节课老师强调的板书修正：构造辅助函数 φ(x) 套用罗尔定理时，为什么要减去割线线性项（注意那个负号）？";
+                    case "TRANSFER" -> "如果已知函数在 (a,b) 上导数恒为 0，你能用刚才讲的拉格朗日中值定理一步推出这个函数是什么形态吗？";
+                    default -> "你说到了连续性的作用，那如果把“闭区间 [a,b] 连续”改成“左端点跳跃间断、其余处处可导”，割线平行的切线还一定存在吗？";
+                };
+            }
+        }
 
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("question_type", questionType);
@@ -190,16 +220,19 @@ public class MockLlmGateway implements LlmGateway {
         String kpId = request.metadata().getOrDefault("knowledge_point_id", "kp-1");
         if ("GRADE".equals(mode)) {
             String studentAnswer = request.metadata().getOrDefault("student_answer", "");
-            boolean mentionsContinuous = studentAnswer.contains("连续");
-            boolean mentionsDifferentiable = studentAnswer.contains("可导");
-
             Map<String, Object> grade = new LinkedHashMap<>();
-            if (mentionsContinuous && mentionsDifferentiable) {
+
+            if (studentAnswer.contains("字迹模糊") || studentAnswer.contains("不确定待复核")) {
+                grade.put("result", "UNCERTAIN");
+                grade.put("score", null);
+                grade.put("feedback", "作答中包含未展开的简写符号，无法可靠判定推导完整性，建议人工确认步骤。");
+                grade.put("error_type", null);
+            } else if (studentAnswer.contains("连续") && studentAnswer.contains("可导")) {
                 grade.put("result", "CORRECT");
                 grade.put("score", 1.0);
                 grade.put("feedback", "推导完整准确：既检验了闭区间连续与开区间可导两个前提条件，也正确求解出了中值点。");
                 grade.put("error_type", null);
-            } else if (mentionsContinuous || mentionsDifferentiable || studentAnswer.length() >= 8) {
+            } else if (studentAnswer.contains("连续") || studentAnswer.contains("可导") || studentAnswer.contains("2ξ+2")) {
                 grade.put("result", "PARTIAL");
                 grade.put("score", 0.7);
                 grade.put("feedback", "结论方向正确，但步骤中未完整验证“闭区间连续、开区间可导”两项定理前提条件。");
@@ -215,7 +248,7 @@ public class MockLlmGateway implements LlmGateway {
         }
 
         // GENERATE 模式
-        int count = Integer.parseInt(request.metadata().getOrDefault("count", "1"));
+        int count = parseIntSafe(request.metadata().getOrDefault("count", "1"), 1);
         String reqType = request.metadata().getOrDefault("question_type", "AUTO");
         String resolvedType = "TRANSFER".equalsIgnoreCase(reqType) ? "TRANSFER" : "ISOMORPHIC";
         String difficulty = request.metadata().getOrDefault("difficulty", "MEDIUM");
@@ -281,7 +314,7 @@ public class MockLlmGateway implements LlmGateway {
         return AiJson.stringify(recap);
     }
 
-    private String buildReviewMock(LlmRequest request) {
+    private String buildReviewMock() {
         return AiJson.stringify(Map.of(
                 "items", List.of(
                         Map.of(
@@ -327,6 +360,14 @@ public class MockLlmGateway implements LlmGateway {
         return list;
     }
 
+    private static int parseIntSafe(String val, int fallback) {
+        try {
+            return Integer.parseInt(val.trim());
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
     private static Map<String, Object> tryLoadFixtures(String configuredPath) {
         if (configuredPath == null || configuredPath.isBlank()) {
             return null;
@@ -345,19 +386,5 @@ public class MockLlmGateway implements LlmGateway {
             }
         }
         return null;
-    }
-
-    @SuppressWarnings("unused")
-    private static Citation toCitation(EvidenceChunk chunk) {
-        String quote = chunk.content().length() > 36 ? chunk.content().substring(0, 36) + "……" : chunk.content();
-        return new Citation(
-                chunk.chunkId(),
-                chunk.assetId(),
-                chunk.segmentId(),
-                chunk.page(),
-                chunk.startMs(),
-                chunk.endMs(),
-                quote
-        );
     }
 }

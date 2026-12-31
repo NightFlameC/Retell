@@ -75,7 +75,7 @@ public class DeepSeekLlmGateway implements LlmGateway {
                 throw new AiException(AiErrorCode.LLM_UNAVAILABLE, "DeepSeek call interrupted", e);
             }
 
-            checkHttpStatus(resp.statusCode(), resp.body());
+            checkHttpStatus(resp.statusCode(), resp.headers().firstValue("Retry-After").orElse(null));
 
             Map<String, Object> parsed = parseCompletionJson(resp.body());
             String content = extractMessageContent(parsed);
@@ -127,8 +127,8 @@ public class DeepSeekLlmGateway implements LlmGateway {
                 throw new AiException(AiErrorCode.LLM_UNAVAILABLE, "DeepSeek stream interrupted", e);
             }
             if (r.statusCode() != 200) {
-                String errBody = readAndCloseQuietly(r.body());
-                checkHttpStatus(r.statusCode(), errBody);
+                readAndCloseQuietly(r.body());
+                checkHttpStatus(r.statusCode(), r.headers().firstValue("Retry-After").orElse(null));
             }
             return r;
         });
@@ -255,23 +255,27 @@ public class DeepSeekLlmGateway implements LlmGateway {
         return payload;
     }
 
-    private void checkHttpStatus(int status, String body) {
+    private void checkHttpStatus(int status, String retryAfterHeader) {
         if (status >= 200 && status < 300) {
             return;
         }
+        Long retryAfterMs = parseRetryAfterMs(retryAfterHeader);
         if (status == 429) {
             throw new RetryableCallException(
-                    new AiException(AiErrorCode.LLM_RATE_LIMITED, "DeepSeek rate limited (HTTP 429)")
+                    new AiException(AiErrorCode.LLM_RATE_LIMITED, "DeepSeek rate limited (HTTP 429)"),
+                    retryAfterMs
             );
         }
         if (status == 504) {
             throw new RetryableCallException(
-                    new AiException(AiErrorCode.LLM_TIMEOUT, "DeepSeek gateway timeout (HTTP 504)")
+                    new AiException(AiErrorCode.LLM_TIMEOUT, "DeepSeek gateway timeout (HTTP 504)"),
+                    retryAfterMs
             );
         }
         if (status >= 500) {
             throw new RetryableCallException(
-                    new AiException(AiErrorCode.LLM_UNAVAILABLE, "DeepSeek server unavailable (HTTP " + status + ")")
+                    new AiException(AiErrorCode.LLM_UNAVAILABLE, "DeepSeek server unavailable (HTTP " + status + ")"),
+                    retryAfterMs
             );
         }
         if (status == 400 || status == 422) {
@@ -279,6 +283,18 @@ public class DeepSeekLlmGateway implements LlmGateway {
         }
         // 401 / 402 (余额不足) / 403：不重试，不泄露内部 Key
         throw new AiException(AiErrorCode.LLM_UNAVAILABLE, "DeepSeek service unavailable (HTTP " + status + ")");
+    }
+
+    private static Long parseRetryAfterMs(String headerVal) {
+        if (headerVal == null || headerVal.isBlank()) {
+            return null;
+        }
+        try {
+            long seconds = Long.parseLong(headerVal.trim());
+            return Math.max(0L, Math.min(5_000L, seconds * 1000L));
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private <T> T executeWithRetry(CallSupplier<T> supplier) {
@@ -296,8 +312,12 @@ public class DeepSeekLlmGateway implements LlmGateway {
                 }
                 long exp = baseBackoff * (1L << (attempt - 1));
                 long jitter = ThreadLocalRandom.current().nextLong(0, Math.max(1L, baseBackoff / 2));
+                long computedWait = Math.min(5_000L, exp + jitter);
+                long sleepMs = retryable.suggestedDelayMs != null
+                        ? Math.max(computedWait, retryable.suggestedDelayMs)
+                        : computedWait;
                 try {
-                    Thread.sleep(Math.min(5_000L, exp + jitter));
+                    Thread.sleep(sleepMs);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     throw lastError;
@@ -388,10 +408,16 @@ public class DeepSeekLlmGateway implements LlmGateway {
 
     private static final class RetryableCallException extends RuntimeException {
         final AiException cause;
+        final Long suggestedDelayMs;
 
         RetryableCallException(AiException cause) {
+            this(cause, null);
+        }
+
+        RetryableCallException(AiException cause, Long suggestedDelayMs) {
             super(cause);
             this.cause = cause;
+            this.suggestedDelayMs = suggestedDelayMs;
         }
     }
 }

@@ -201,11 +201,17 @@ public class TeachbackService {
                 .map(AiPersistencePort.TeachbackTurnRecord::helpLevel)
                 .orElse("L0");
 
+        List<String> previousQuestionTypes = history.stream()
+                .filter(t -> "ASSISTANT".equalsIgnoreCase(t.role()) && t.questionType() != null)
+                .map(AiPersistencePort.TeachbackTurnRecord::questionType)
+                .toList();
+
         TeachbackStateMachine.TurnDecision decision = stateMachine.planNextTurn(
                 req.helpLevel(),
                 lastAssistantHelp,
                 req.content(),
-                assistantTurnsSoFar
+                assistantTurnsSoFar,
+                previousQuestionTypes
         );
 
         orchestrator.checkUserQuota(userId);
