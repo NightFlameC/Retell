@@ -14,16 +14,24 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class PromptLoader {
 
-    private static final String DEFAULT_VERSION = "v1";
+    private final String defaultVersion;
     private final Map<String, PromptTemplate> cache = new ConcurrentHashMap<>();
 
+    public PromptLoader() {
+        this("v1");
+    }
+
+    public PromptLoader(String defaultVersion) {
+        this.defaultVersion = (defaultVersion == null || defaultVersion.isBlank()) ? "v1" : defaultVersion.trim();
+    }
+
     public PromptTemplate load(String expert) {
-        return load(expert, DEFAULT_VERSION);
+        return load(expert, defaultVersion);
     }
 
     public PromptTemplate load(String expert, String version) {
         String normExpert = expert.trim().toLowerCase();
-        String normVersion = (version == null || version.isBlank()) ? DEFAULT_VERSION : version.trim();
+        String normVersion = (version == null || version.isBlank()) ? defaultVersion : version.trim();
         String key = normExpert + ":" + normVersion;
         return cache.computeIfAbsent(key, k -> readTemplate(normExpert, normVersion));
     }

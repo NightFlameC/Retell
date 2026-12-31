@@ -8,10 +8,12 @@ import com.retell.ai.expert.TeachbackExpert;
 import com.retell.ai.gateway.LlmGateway;
 import com.retell.ai.gateway.ModelClass;
 import com.retell.ai.orchestrator.AiOrchestrator;
+import com.retell.ai.orchestrator.LearnerProfileAnalyzer;
 import com.retell.ai.orchestrator.TeachbackState;
 import com.retell.ai.orchestrator.TeachbackStateMachine;
 import com.retell.ai.port.AiPersistencePort;
 import com.retell.ai.port.CourseAccessPort;
+import com.retell.ai.port.MasteryPort;
 import com.retell.ai.rag.EvidenceChunk;
 import com.retell.ai.rag.RetrievalService;
 import jakarta.servlet.http.HttpServletResponse;
@@ -43,6 +45,7 @@ public class TeachbackService {
     private final LlmGateway llmGateway;
     private final SseStreamHelper sseStreamHelper;
     private final AiProperties properties;
+    private final LearnerProfileAnalyzer learnerProfileAnalyzer;
 
     public TeachbackService(
             AiOrchestrator orchestrator,
@@ -54,6 +57,30 @@ public class TeachbackService {
             SseStreamHelper sseStreamHelper,
             AiProperties properties
     ) {
+        this(
+                orchestrator,
+                courseAccessPort,
+                retrievalService,
+                persistencePort,
+                stateMachine,
+                llmGateway,
+                sseStreamHelper,
+                properties,
+                new LearnerProfileAnalyzer(persistencePort, new MasteryPort.InMemoryMasteryAdapter())
+        );
+    }
+
+    public TeachbackService(
+            AiOrchestrator orchestrator,
+            CourseAccessPort courseAccessPort,
+            RetrievalService retrievalService,
+            AiPersistencePort persistencePort,
+            TeachbackStateMachine stateMachine,
+            LlmGateway llmGateway,
+            SseStreamHelper sseStreamHelper,
+            AiProperties properties,
+            LearnerProfileAnalyzer learnerProfileAnalyzer
+    ) {
         this.orchestrator = orchestrator;
         this.courseAccessPort = courseAccessPort;
         this.retrievalService = retrievalService;
@@ -62,6 +89,7 @@ public class TeachbackService {
         this.llmGateway = llmGateway;
         this.sseStreamHelper = sseStreamHelper;
         this.properties = properties;
+        this.learnerProfileAnalyzer = learnerProfileAnalyzer;
     }
 
     public TeachbackDtos.CreateTeachbackResponse createTeachback(
@@ -99,13 +127,19 @@ public class TeachbackService {
                 properties.getRagTopK()
         );
 
+        LearnerProfileAnalyzer.LearnerInsight learnerInsight =
+                learnerProfileAnalyzer.analyzeForKnowledgePoint(userId, kp.id());
+        String enrichedKpTitle = learnerInsight.dominantErrorType() != null
+                ? kp.title() + "（历史薄弱点：" + learnerInsight.dominantErrorType() + "）"
+                : kp.title();
+
         TeachbackExpert.TurnResult first = orchestrator.teachback().generateFirstTurn(
                 requestId,
                 userId,
                 session.courseId(),
                 req.sessionId(),
                 kp.id(),
-                kp.title(),
+                enrichedKpTitle,
                 req.selfRating(),
                 evidence
         );

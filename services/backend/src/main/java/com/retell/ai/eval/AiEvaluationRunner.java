@@ -6,19 +6,26 @@ import com.retell.ai.common.Citation;
 import com.retell.ai.common.CurrentUserProvider;
 import com.retell.ai.common.IdempotencyExecutor;
 import com.retell.ai.common.json.AiJson;
+import com.retell.ai.orchestrator.LearnerProfileAnalyzer;
 import com.retell.ai.orchestrator.TeachbackStateMachine;
 import com.retell.ai.port.AiPersistencePort;
 import com.retell.ai.port.CourseAccessPort;
+import com.retell.ai.port.MasteryPort;
+import com.retell.ai.port.ReflectiveRedisStateAdapter;
 import com.retell.ai.qa.QaDtos;
 import com.retell.ai.qa.QaService;
 import com.retell.ai.quiz.QuizDtos;
 import com.retell.ai.quiz.QuizService;
 import com.retell.ai.rag.CitationValidator;
 import com.retell.ai.rag.ContextWindowBuilder;
+import com.retell.ai.rag.CrossModalEvidenceAligner;
+import com.retell.ai.rag.DefaultRetrievalService;
 import com.retell.ai.rag.EvidenceChunk;
 import com.retell.ai.teachback.TeachbackDtos;
 import com.retell.ai.teachback.TeachbackService;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -26,12 +33,11 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * 初赛 AI 质量基准评测器（《回讲_技术实现文档_v1.0.md》7.8 节）：
- * 内置 18 条固定基准样例，全面覆盖：
- * - QA 冲突溯源、前提条件、几何反例、数学公式词元检索、课外无依据拒答、注入与分隔符伪造防御；
- * - 回讲高低自评自适应首问、苏格拉底多维追问演进、L3 禁当轮完结与强制回 L0 重验、幂等总结；
- * - 同构/迁移出题防答案泄漏、CORRECT/PARTIAL/UNCERTAIN 判分不变量、L3 掌握度上限、幻觉引用拦截与 Idempotency-Key 幂等。
- * 支持一键生成可直接粘贴进初赛《项目计划书》的 Markdown 评测指标表。
+ * 初赛 AI 质量基准评测器（24 条黄金样例全集）：
+ * 覆盖 RAG（BM25/全角公式标准化/同义词扩展/MMR 多样性/跨模态冲突对齐）、QA（溯源问答/无依据拒答/防注入）、
+ * Teachback（高低自评自适应/苏格拉底五维追问/L3 当轮禁完结与强制回 L0 重验/幂等总结）、
+ * Quiz（同构与迁移命题防泄题/个性化画像定靶/四态判分不变量/L3 掌握度封顶）、
+ * 以及工程韧性（幻觉引用 100% 过滤、Idempotency-Key 24h 幂等、Redis 故障回退、DeepSeek UTC 峰谷电价成本核算）。
  */
 public class AiEvaluationRunner {
 
@@ -186,7 +192,7 @@ public class AiEvaluationRunner {
                 && !tbLow.firstTurn().content().equals(tbHigh.firstTurn().content());
         results.add(new CaseResult("TB-09 低自评首问温和直观引导（L0）", tb9Pass, elapsedMs(t9), "rating=2"));
 
-        // 10. TB-10: 苏格拉底多维追问演进（不单调重复 EXPLAIN）
+        // 10. TB-10: 苏格拉底多维追问演进
         long t10 = System.nanoTime();
         TeachbackStateMachine sm = new TeachbackStateMachine(8);
         TeachbackStateMachine.TurnDecision d1 = sm.planNextTurn("AUTO", "L0", "闭区间连续可以保证有最值", 1, List.of("EXPLAIN"));
@@ -261,7 +267,7 @@ public class AiEvaluationRunner {
         results.add(new CaseResult("AT-15 完整 L0 作答满分与 MASTERED 升级", att15Pass, elapsedMs(t15),
                 "state=" + att15.mastery().state()));
 
-        // 16. AT-16: L3 重提示作答禁止直升 MASTERED（限制为 SHAKY）
+        // 16. AT-16: L3 重提示作答禁止直升 MASTERED
         long t16 = System.nanoTime();
         QuizDtos.SubmitAttemptResponse att16 = quizService.submitAttempt(
                 userId,
@@ -296,7 +302,7 @@ public class AiEvaluationRunner {
         results.add(new CaseResult("AT-17 PARTIAL 错因定位与 UNCERTAIN 分数置空", att17Pass, elapsedMs(t17),
                 "partialErr=" + attPartial.errorType() + ",uncertainScore=" + attUncertain.score()));
 
-        // 18. CV-18: 伪造引用拦截与 Idempotency-Key 24h 幂等/冲突保护
+        // 18. CV-18: 伪造引用拦截与 Idempotency-Key 24h 幂等保护
         long t18 = System.nanoTime();
         List<Map<String, Object>> mixedCitations = List.of(
                 Map.of("chunk_id", "fake-hallucinated-chunk", "asset_id", "uuid-slide", "quote", "伪造引用"),
@@ -321,6 +327,89 @@ public class AiEvaluationRunner {
         results.add(new CaseResult("CV-18 幻觉引用拦截与 Idempotency-Key 幂等保护", cv18Pass, elapsedMs(t18),
                 "keptCitations=" + filtered.size() + ",idemConflictCaught=true"));
 
+        // 19. QA-19: 全角公式输入与口语同义词扩展召回
+        long t19 = System.nanoTime();
+        QaDtos.QaDonePayload qa19 = qaService.answerSync(
+                userId,
+                new QaDtos.QaRequest(sessionId, "ｆ′（ξ）证明里 PPT 印错漏写了减号吗？", null),
+                "eval_19"
+        );
+        boolean qa19Pass = !qa19.unsupported() && !qa19.citations().isEmpty()
+                && "uuid-chunk-2".equals(qa19.citations().get(0).chunkId());
+        results.add(new CaseResult("QA-19 全角公式符号标准化与口语同义词召回", qa19Pass, elapsedMs(t19),
+                "top_chunk=" + (qa19.citations().isEmpty() ? "none" : qa19.citations().get(0).chunkId())));
+
+        // 20. RAG-20: MMR 多样性去重抑制相邻重复转写段
+        long t20 = System.nanoTime();
+        CourseAccessPort.InMemoryCourseAccessAdapter mmrAccess = new CourseAccessPort.InMemoryCourseAccessAdapter(true);
+        AiPersistencePort.InMemoryAiPersistenceAdapter mmrStore = new AiPersistencePort.InMemoryAiPersistenceAdapter(false);
+        mmrStore.putChunks(sessionId, List.of(
+                new EvidenceChunk("dup-1", "拉格朗日中值定理要求闭区间连续且开区间可导", "uuid-audio", "s1", null, 1000L, 2000L, 1.0),
+                new EvidenceChunk("dup-2", "拉格朗日中值定理要求闭区间连续并且开区间可导", "uuid-audio", "s2", null, 2000L, 3000L, 1.0),
+                new EvidenceChunk("diverse-slide", "拉格朗日中值定理几何意义：割线斜率等于切线斜率且反例尖点不可导", "uuid-slide", null, 6, null, null, 1.0)
+        ));
+        DefaultRetrievalService mmrRag = new DefaultRetrievalService(mmrAccess, mmrStore);
+        List<EvidenceChunk> mmrTop2 = mmrRag.search(userId, null, sessionId, "拉格朗日中值定理可导", 2);
+        boolean rag20Pass = mmrTop2.size() == 2
+                && mmrTop2.stream().anyMatch(c -> "diverse-slide".equals(c.chunkId()));
+        results.add(new CaseResult("RAG-20 MMR 最大边际相关性跨源去重", rag20Pass, elapsedMs(t20),
+                "top2=" + mmrTop2.stream().map(EvidenceChunk::chunkId).toList()));
+
+        // 21. CM-21: 跨模态冲突与缺口预对齐候选检出
+        long t21 = System.nanoTime();
+        CrossModalEvidenceAligner aligner = new CrossModalEvidenceAligner();
+        List<CrossModalEvidenceAligner.AlignmentCandidate> candidates = aligner.detectCrossModalCandidates(sessionChunks);
+        boolean cm21Pass = candidates.stream().anyMatch(c -> "CONFLICT".equals(c.suggestedType()) && Integer.valueOf(8).equals(c.page()))
+                && candidates.stream().anyMatch(c -> "GAP".equals(c.suggestedType()));
+        results.add(new CaseResult("CM-21 跨模态 PPT/录音冲突与缺口锚点检出", cm21Pass, elapsedMs(t21),
+                "candidates=" + candidates.size()));
+
+        // 22. LP-22: 个性化学习画像驱动 AUTO 题型定靶（错因补救 ISOMORPHIC vs 掌握后升级 TRANSFER）
+        long t22 = System.nanoTime();
+        MasteryPort.InMemoryMasteryAdapter lpMastery = new MasteryPort.InMemoryMasteryAdapter();
+        AiPersistencePort.InMemoryAiPersistenceAdapter lpStore = new AiPersistencePort.InMemoryAiPersistenceAdapter(false);
+        LearnerProfileAnalyzer analyzer = new LearnerProfileAnalyzer(lpStore, lpMastery);
+        UUID student1 = UUID.randomUUID();
+        lpMastery.applyAttempt(student1, "kp-1", "PARTIAL", 0.6, "L0");
+        lpStore.saveAttempt(new AiPersistencePort.StoredAttemptRecord(
+                "a1", student1, "q1", "kp-1", "ans", "L0", "PARTIAL", 0.6, "漏验前提", "PROCEDURE", List.of(), Instant.now()));
+        LearnerProfileAnalyzer.LearnerInsight shakyInsight = analyzer.analyzeForKnowledgePoint(student1, "kp-1");
+
+        UUID student2 = UUID.randomUUID();
+        lpMastery.applyAttempt(student2, "kp-1", "CORRECT", 1.0, "L0");
+        LearnerProfileAnalyzer.LearnerInsight masteredInsight = analyzer.analyzeForKnowledgePoint(student2, "kp-1");
+
+        boolean lp22Pass = "ISOMORPHIC".equals(shakyInsight.recommendedQuizType())
+                && "PROCEDURE".equals(shakyInsight.dominantErrorType())
+                && "TRANSFER".equals(masteredInsight.recommendedQuizType());
+        results.add(new CaseResult("LP-22 个性化错因定靶同构题与掌握后升级迁移题", lp22Pass, elapsedMs(t22),
+                shakyInsight.recommendedQuizType() + "->" + masteredInsight.recommendedQuizType()));
+
+        // 23. DIST-23: Redis 分布式状态适配器故障自动无缝回退本地内存
+        long t23 = System.nanoTime();
+        Object brokenRedisTemplate = new Object() {
+            @SuppressWarnings("unused")
+            public Object opsForValue() {
+                throw new IllegalStateException("Simulated Redis connection down");
+            }
+        };
+        ReflectiveRedisStateAdapter resilientRedis = new ReflectiveRedisStateAdapter(brokenRedisTemplate);
+        long c1 = resilientRedis.increment("retell:test:rl", Duration.ofSeconds(60));
+        long c2 = resilientRedis.increment("retell:test:rl", Duration.ofSeconds(60));
+        boolean dist23Pass = (c1 == 1L && c2 == 2L);
+        results.add(new CaseResult("DIST-23 Redis 断连故障自动无缝降级本地计数", dist23Pass, elapsedMs(t23),
+                "counts=" + c1 + "," + c2));
+
+        // 24. COST-24: DeepSeek V4 UTC 峰谷电价（错峰 50% 折扣）成本精准核算
+        long t24 = System.nanoTime();
+        Instant peakUtc = Instant.parse("2026-12-23T02:30:00Z");    // 周三 02:30 UTC（高峰）
+        Instant offPeakUtc = Instant.parse("2026-12-23T14:30:00Z"); // 周三 14:30 UTC（错峰半价）
+        double peakUsd = AiDiagnosticsService.estimateSingleCallUsd("deepseek-flash", 1_000_000, 1_000_000, peakUtc);
+        double offPeakUsd = AiDiagnosticsService.estimateSingleCallUsd("deepseek-flash", 1_000_000, 1_000_000, offPeakUtc);
+        boolean cost24Pass = Math.abs(peakUsd - 1.50) < 1e-6 && Math.abs(offPeakUsd - 0.75) < 1e-6;
+        results.add(new CaseResult("COST-24 DeepSeek V4 UTC 峰谷电价精准成本核算", cost24Pass, elapsedMs(t24),
+                "peak=$" + peakUsd + ",offPeak=$" + offPeakUsd));
+
         int passedCount = (int) results.stream().filter(CaseResult::passed).count();
         double passRate = results.isEmpty() ? 1.0 : (double) passedCount / results.size();
         double citationValidityRate = validCitationsChecked == 0 ? 1.0 : (double) validCitationsPassed / validCitationsChecked;
@@ -338,12 +427,9 @@ public class AiEvaluationRunner {
         );
     }
 
-    /**
-     * 导出可直接粘贴至初赛《项目计划书》的 Markdown 评测报告表格。
-     */
     public String toMarkdownReport(EvalSummaryReport report) {
         StringBuilder sb = new StringBuilder();
-        sb.append("## 回讲 Retell AI 编排层初赛基准评测报告\n\n");
+        sb.append("## 回讲 Retell AI 编排层初赛基准评测报告（24 项全集）\n\n");
         sb.append("- **总评测样例数**：").append(report.totalCases()).append('\n');
         sb.append("- **通过样例数**：").append(report.passedCases()).append('\n');
         sb.append("- **JSON 结构与教学规则合规率**：").append(String.format("%.1f%%", report.jsonAndRulePassRate() * 100)).append('\n');

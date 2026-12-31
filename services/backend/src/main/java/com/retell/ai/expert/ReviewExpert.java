@@ -33,7 +33,7 @@ public class ReviewExpert {
             List<Map<String, Object>> recentAttempts,
             List<Map<String, Object>> unresolvedFindings
     ) {
-        PromptTemplate template = promptLoader.load("review", "v1");
+        PromptTemplate template = promptLoader.load("review");
         String rendered = template.render(Map.of(
                 "course_id", courseId != null ? courseId : "ALL",
                 "mastery_json", AiJson.stringify(masteryRecords),

@@ -6,9 +6,9 @@ import com.retell.ai.port.CourseAccessPort;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -17,17 +17,19 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 升级版混合 RAG 检索服务（BM25 词法评分 + 数学公式/希腊字母特征保留 + 可选 pgvector 向量检索 RRF 倒数秩融合）：
+ * 混合多阶段 RAG 检索服务（全角公式标准化 + 同义概念扩展 + Okapi BM25 + pgvector RRF 融合 + MMR 多样性去重）：
  * 1. 严格校验课堂与课程归属（零跨用户数据泄露）；
- * 2. 针对理工科课堂专门保留希腊字母（ξ/φ/α/β/Δ）、导数符号 f'(x)、区间 [a,b]/(a,b) 等公式特征；
- * 3. 采用 Okapi BM25（k1=1.5, b=0.75）计算文档区分度，若存在向量检索结果则通过 RRF（1/(60+rank)）融合排序；
- * 4. 零相关查询严格返回空列表，确保 QaExpert 100% 触发无依据拒答（unsupported=true）。
+ * 2. 通过 StemQueryNormalizer 统一全角/半角数学符号并扩展口语-教材同义词；
+ * 3. 采用 Okapi BM25（k1=1.5, b=0.75）计算相关性，若存在向量检索结果则通过 RRF（1/(60+rank)）融合；
+ * 4. 采用 MMR（Maximal Marginal Relevance, lambda=0.75）抑制高度重叠的相邻转写段，优先覆盖 PPT + 录音多源证据；
+ * 5. 零相关查询严格返回空列表，确保 QaExpert 100% 触发无依据拒答（unsupported=true）。
  */
 public class DefaultRetrievalService implements RetrievalService {
 
     private static final double BM25_K1 = 1.5;
     private static final double BM25_B = 0.75;
     private static final int RRF_K = 60;
+    private static final double MMR_LAMBDA = 0.75;
 
     private static final Pattern MATH_EXPRESSION_PATTERN = Pattern.compile(
             "[a-zA-Zα-ωΑ-Ω]+'\\([a-zA-Zα-ωΑ-Ω0-9]+\\)"
@@ -86,23 +88,93 @@ public class DefaultRetrievalService implements RetrievalService {
             return candidates.subList(0, Math.min(limit, candidates.size()));
         }
 
-        List<EvidenceChunk> bm25Ranked = rankByBm25(candidates, query);
+        String expandedQuery = StemQueryNormalizer.normalizeAndExpandQuery(query);
+        List<EvidenceChunk> ranked = rankByBm25(candidates, expandedQuery);
 
-        // 若启用了查询向量化且持久化层支持 pgvector 检索，执行 RRF（Reciprocal Rank Fusion）混合重排
         Optional<List<Double>> queryVector = queryEmbeddingPort.embedQuery(query);
         if (queryVector.isPresent()) {
             List<EvidenceChunk> vectorRanked = persistencePort.searchChunksByVector(
                     userId, sessionId, queryVector.get(), limit * 2);
             if (!vectorRanked.isEmpty()) {
-                return fuseWithRrf(bm25Ranked, vectorRanked, limit);
+                ranked = fuseWithRrf(ranked, vectorRanked, limit * 2);
             }
         }
 
-        return bm25Ranked.subList(0, Math.min(limit, bm25Ranked.size()));
+        if (ranked.size() <= 1) {
+            return ranked;
+        }
+        return diversifyWithMmr(ranked, limit);
     }
 
-    private List<EvidenceChunk> rankByBm25(List<EvidenceChunk> docs, String query) {
-        Map<String, Integer> queryTerms = extractTermFrequencies(query);
+    /**
+     * MMR（Maximal Marginal Relevance）多样性重排：在保持榜首最高相关片段不变的前提下，
+     * 抑制与已选片段高度重复的冗余片段，提升跨资产（PPT + 录音 + 笔记）覆盖度。
+     */
+    private List<EvidenceChunk> diversifyWithMmr(List<EvidenceChunk> candidates, int topK) {
+        double maxRel = candidates.stream().mapToDouble(EvidenceChunk::score).max().orElse(1.0);
+        if (maxRel <= 0.0) {
+            maxRel = 1.0;
+        }
+
+        Map<EvidenceChunk, Set<String>> featureCache = new HashMap<>();
+        for (EvidenceChunk c : candidates) {
+            featureCache.put(c, extractTermFrequencies(c.content(), false).keySet());
+        }
+
+        List<EvidenceChunk> remaining = new ArrayList<>(candidates);
+        List<EvidenceChunk> selected = new ArrayList<>(Math.min(topK, candidates.size()));
+
+        // 第 1 名始终锁定相关性最高片段
+        selected.add(remaining.remove(0));
+
+        while (!remaining.isEmpty() && selected.size() < topK) {
+            EvidenceChunk bestCandidate = null;
+            double bestMmrScore = Double.NEGATIVE_INFINITY;
+
+            for (EvidenceChunk cand : remaining) {
+                double normRel = cand.score() / maxRel;
+                Set<String> candTerms = featureCache.get(cand);
+                double maxSimToSelected = 0.0;
+                for (EvidenceChunk sel : selected) {
+                    double sim = jaccardSimilarity(candTerms, featureCache.get(sel));
+                    if (sim > maxSimToSelected) {
+                        maxSimToSelected = sim;
+                    }
+                }
+                double mmr = MMR_LAMBDA * normRel - (1.0 - MMR_LAMBDA) * maxSimToSelected;
+                if (mmr > bestMmrScore) {
+                    bestMmrScore = mmr;
+                    bestCandidate = cand;
+                }
+            }
+
+            if (bestCandidate == null) {
+                break;
+            }
+            remaining.remove(bestCandidate);
+            selected.add(bestCandidate);
+        }
+        return selected;
+    }
+
+    private static double jaccardSimilarity(Set<String> a, Set<String> b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) {
+            return 0.0;
+        }
+        int intersection = 0;
+        Set<String> smaller = a.size() <= b.size() ? a : b;
+        Set<String> larger = a.size() <= b.size() ? b : a;
+        for (String t : smaller) {
+            if (larger.contains(t)) {
+                intersection++;
+            }
+        }
+        int union = a.size() + b.size() - intersection;
+        return union <= 0 ? 0.0 : (double) intersection / union;
+    }
+
+    private List<EvidenceChunk> rankByBm25(List<EvidenceChunk> docs, String normalizedExpandedQuery) {
+        Map<String, Integer> queryTerms = extractTermFrequencies(normalizedExpandedQuery, false);
         if (queryTerms.isEmpty()) {
             return List.of();
         }
@@ -114,7 +186,7 @@ public class DefaultRetrievalService implements RetrievalService {
         double totalLen = 0.0;
 
         for (EvidenceChunk doc : docs) {
-            Map<String, Integer> tfMap = extractTermFrequencies(doc.content());
+            Map<String, Integer> tfMap = extractTermFrequencies(doc.content(), true);
             docTermMaps.add(tfMap);
             int len = tfMap.values().stream().mapToInt(Integer::intValue).sum();
             docLengths.add(Math.max(1, len));
@@ -141,7 +213,7 @@ public class DefaultRetrievalService implements RetrievalService {
                 double idf = Math.log(1.0 + (nDocs - df + 0.5) / (df + 0.5));
                 double numerator = tf * (BM25_K1 + 1.0);
                 double denominator = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (docLen / avgDocLen));
-                double termWeight = term.length() >= 2 ? 1.25 : 0.65;
+                double termWeight = term.startsWith("math:") ? 1.6 : (term.length() >= 2 ? 1.25 : 0.65);
                 bm25 += idf * (numerator / denominator) * termWeight;
             }
 
@@ -203,14 +275,13 @@ public class DefaultRetrievalService implements RetrievalService {
         return fused.subList(0, Math.min(topK, fused.size()));
     }
 
-    private Map<String, Integer> extractTermFrequencies(String text) {
+    private Map<String, Integer> extractTermFrequencies(String text, boolean normalizeFirst) {
         Map<String, Integer> tf = new HashMap<>();
         if (text == null || text.isBlank()) {
             return tf;
         }
-        String lower = text.toLowerCase(Locale.ROOT);
+        String lower = normalizeFirst ? StemQueryNormalizer.normalizeSymbols(text) : text;
 
-        // 1. 提取数学公式符号与希腊字母（如 f'(ξ)、[a,b]、(0,2)、φ、ξ）
         Matcher mathMatcher = MATH_EXPRESSION_PATTERN.matcher(lower);
         while (mathMatcher.find()) {
             String token = mathMatcher.group().replaceAll("\\s+", "");
@@ -219,7 +290,6 @@ public class DefaultRetrievalService implements RetrievalService {
             }
         }
 
-        // 2. 提取连续中文字符 2-gram 与英文数字词元
         StringBuilder cjkRun = new StringBuilder();
         StringBuilder asciiWord = new StringBuilder();
 
@@ -274,5 +344,10 @@ public class DefaultRetrievalService implements RetrievalService {
         Character.UnicodeBlock block = Character.UnicodeBlock.of(c);
         return block == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS
                 || block == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS_EXTENSION_A;
+    }
+
+    @SuppressWarnings("unused")
+    private static Set<String> copySet(Set<String> src) {
+        return new HashSet<>(src);
     }
 }

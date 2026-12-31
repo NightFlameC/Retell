@@ -10,6 +10,7 @@ import com.retell.ai.common.UserRateLimiter;
 import com.retell.ai.common.json.AiJson;
 import com.retell.ai.common.json.AiJsonSchemaValidator;
 import com.retell.ai.config.AiProperties;
+import com.retell.ai.eval.AiDiagnosticsService;
 import com.retell.ai.eval.AiEvaluationRunner;
 import com.retell.ai.expert.QaExpert;
 import com.retell.ai.expert.QuizExpert;
@@ -26,12 +27,16 @@ import com.retell.ai.gateway.LlmStreamHandler;
 import com.retell.ai.gateway.MockLlmGateway;
 import com.retell.ai.gateway.ModelClass;
 import com.retell.ai.gateway.ResilientLlmGateway;
+import com.retell.ai.gateway.SpringAiBridgeLlmGateway;
 import com.retell.ai.orchestrator.AiOrchestrator;
+import com.retell.ai.orchestrator.LearnerProfileAnalyzer;
 import com.retell.ai.orchestrator.StructuredOutputExecutor;
 import com.retell.ai.orchestrator.TeachbackStateMachine;
+import com.retell.ai.port.AiDistributedStatePort;
 import com.retell.ai.port.AiPersistencePort;
 import com.retell.ai.port.CourseAccessPort;
 import com.retell.ai.port.MasteryPort;
+import com.retell.ai.port.ReflectiveRedisStateAdapter;
 import com.retell.ai.port.SessionInsightPort;
 import com.retell.ai.prompt.PromptLoader;
 import com.retell.ai.qa.QaDtos;
@@ -40,9 +45,11 @@ import com.retell.ai.quiz.QuizDtos;
 import com.retell.ai.quiz.QuizService;
 import com.retell.ai.rag.CitationValidator;
 import com.retell.ai.rag.ContextWindowBuilder;
+import com.retell.ai.rag.CrossModalEvidenceAligner;
 import com.retell.ai.rag.DefaultRetrievalService;
 import com.retell.ai.rag.EvidenceChunk;
 import com.retell.ai.rag.QueryEmbeddingPort;
+import com.retell.ai.rag.StemQueryNormalizer;
 import com.retell.ai.teachback.TeachbackDtos;
 import com.retell.ai.teachback.TeachbackService;
 import org.junit.jupiter.api.Test;
@@ -65,6 +72,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -81,25 +89,36 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 工作包 C（com.retell.ai）15 项全覆盖单元测试套件。
+ * 工作包 C（com.retell.ai）22 项核心单元与组件测试套件（配合 MockMvc 集成测试共计 25+ 测试项）。
  */
 class AiModuleUnitTest {
 
     @Test
-    void shouldPassAllEighteenBenchmarkEvaluationCasesAndExportMarkdown() {
+    void shouldPassAllTwentyFourBenchmarkEvaluationCasesAndExportMarkdown() {
         TestContext ctx = createContext("mock", true);
         AiEvaluationRunner.EvalSummaryReport report = ctx.evaluationRunner.runDefaultBenchmark();
 
-        assertEquals(18, report.totalCases());
-        assertEquals(18, report.passedCases(), () -> "Failed cases: " + report.cases());
+        assertEquals(24, report.totalCases());
+        assertEquals(24, report.passedCases(), () -> "Failed cases: " + report.cases());
         assertEquals(1.0, report.jsonAndRulePassRate(), 0.001);
         assertEquals(1.0, report.citationValidityRate(), 0.001);
         assertEquals(1.0, report.noEvidenceRefusalRate(), 0.001);
 
         String md = ctx.evaluationRunner.toMarkdownReport(report);
+        assertTrue(md.contains("24"));
         assertTrue(md.contains("100.0%"));
-        assertTrue(md.contains("QA-01"));
-        assertTrue(md.contains("CV-18"));
+        assertTrue(md.contains("COST-24"));
+    }
+
+    @Test
+    void stemQueryNormalizerShouldConvertFullWidthMathAndExpandColloquialSynonyms() {
+        String normalized = StemQueryNormalizer.normalizeSymbols("ｆ′（ξ）＝（ｆ（ｂ）−ｆ（ａ））／（ｂ−ａ） 【ａ，ｂ】");
+        assertEquals("f'(ξ)=(f(b)-f(a))/(b-a) [a,b]", normalized);
+
+        String expanded = StemQueryNormalizer.normalizeAndExpandQuery("PPT印错漏写了减号导致没有最值");
+        assertTrue(expanded.contains("负号"));
+        assertTrue(expanded.contains("最大值"));
+        assertTrue(expanded.contains("少了一个"));
     }
 
     @Test
@@ -118,6 +137,67 @@ class AiModuleUnitTest {
 
         List<EvidenceChunk> irrelevant = ctx.retrievalService.search(user, null, sid, "西红柿炒鸡蛋放多少盐？", 3);
         assertTrue(irrelevant.isEmpty());
+    }
+
+    @Test
+    void mmrDiversityRerankingShouldSuppressNearDuplicateTranscriptSegments() {
+        CourseAccessPort.InMemoryCourseAccessAdapter access = new CourseAccessPort.InMemoryCourseAccessAdapter(true);
+        AiPersistencePort.InMemoryAiPersistenceAdapter store = new AiPersistencePort.InMemoryAiPersistenceAdapter(false);
+        String sid = CourseAccessPort.DEMO_SESSION_ID;
+        store.putChunks(sid, List.of(
+                new EvidenceChunk("audio-dup-1", "拉格朗日中值定理必须满足闭区间连续和开区间可导两个前提条件", "uuid-audio", "s1", null, 1000L, 2000L, 1.0),
+                new EvidenceChunk("audio-dup-2", "拉格朗日中值定理必须满足闭区间连续与开区间可导两项前提条件", "uuid-audio", "s2", null, 2100L, 3000L, 1.0),
+                new EvidenceChunk("slide-diverse", "拉格朗日中值定理反例：尖点不可导导致割线平行切线不存在", "uuid-slide", null, 6, null, null, 1.0)
+        ));
+        DefaultRetrievalService rag = new DefaultRetrievalService(access, store);
+        List<EvidenceChunk> top2 = rag.search(CurrentUserProvider.DEMO_USER_ID, null, sid, "拉格朗日中值定理不可导", 2);
+
+        assertEquals(2, top2.size());
+        assertTrue(top2.stream().anyMatch(c -> "slide-diverse".equals(c.chunkId())));
+    }
+
+    @Test
+    void crossModalEvidenceAlignerShouldExtractPageAlignedConflictAndGapAnchors() {
+        TestContext ctx = createContext("mock", true);
+        List<EvidenceChunk> chunks = ctx.persistencePort.findChunksBySession(
+                CurrentUserProvider.DEMO_USER_ID, CourseAccessPort.DEMO_SESSION_ID);
+        CrossModalEvidenceAligner aligner = new CrossModalEvidenceAligner();
+        List<CrossModalEvidenceAligner.AlignmentCandidate> candidates = aligner.detectCrossModalCandidates(chunks);
+
+        assertFalse(candidates.isEmpty());
+        assertTrue(candidates.stream().anyMatch(c -> "CONFLICT".equals(c.suggestedType()) && Integer.valueOf(8).equals(c.page())));
+        assertTrue(candidates.stream().anyMatch(c -> "GAP".equals(c.suggestedType())));
+    }
+
+    @Test
+    void learnerProfileAnalyzerShouldPersonalizeQuizTypeWithoutCrossUserLeakage() {
+        TestContext ctx = createContext("mock", true);
+        UUID userA = CurrentUserProvider.DEMO_USER_ID;
+        UUID userB = UUID.randomUUID();
+        ctx.courseAccess.registerSession(new CourseAccessPort.SessionInfo("session-b", "course-b", userB, "高数B"));
+        ctx.courseAccess.registerKnowledgePoint(new CourseAccessPort.KnowledgePointInfo("kp-1", "session-b", "中值定理", "摘要"));
+        ctx.persistencePort.putChunks("session-b", ctx.persistencePort.findChunksBySession(userA, CourseAccessPort.DEMO_SESSION_ID));
+
+        // User A 先生成一题并完美 L0 作答升级为 MASTERED
+        QuizDtos.GenerateQuestionsResponse genA1 = ctx.quizService.generateQuestions(
+                userA, new QuizDtos.GenerateQuestionsRequest(CourseAccessPort.DEMO_SESSION_ID, "kp-1", 1, "AUTO", "MEDIUM"), "r1");
+        assertEquals("ISOMORPHIC", genA1.questions().get(0).type()); // 首次默认同构巩固
+
+        ctx.quizService.submitAttempt(
+                userA,
+                new QuizDtos.SubmitAttemptRequest(genA1.questions().get(0).id(), "闭区间连续且开区间可导，ξ=1", "L0"),
+                "r2"
+        );
+
+        // User A 再次请求 type=AUTO 时，因已 MASTERED，应自动升级为 TRANSFER 迁移变式题！
+        QuizDtos.GenerateQuestionsResponse genA2 = ctx.quizService.generateQuestions(
+                userA, new QuizDtos.GenerateQuestionsRequest(CourseAccessPort.DEMO_SESSION_ID, "kp-1", 1, "AUTO", "MEDIUM"), "r3");
+        assertEquals("TRANSFER", genA2.questions().get(0).type());
+
+        // User B 从未作答，严禁混用 User A 的 MASTERED 画像，首次 AUTO 仍应为 ISOMORPHIC
+        QuizDtos.GenerateQuestionsResponse genB1 = ctx.quizService.generateQuestions(
+                userB, new QuizDtos.GenerateQuestionsRequest("session-b", "kp-1", 1, "AUTO", "MEDIUM"), "r4");
+        assertEquals("ISOMORPHIC", genB1.questions().get(0).type());
     }
 
     @Test
@@ -163,7 +243,7 @@ class AiModuleUnitTest {
         );
         String safeJson = builder.buildSafeEvidenceJson(chunks);
         assertTrue(safeJson.contains("c1"));
-        assertFalse(safeJson.contains("c3")); // 超过总预算 260 字符后被安全截断淘汰
+        assertFalse(safeJson.contains("c3"));
     }
 
     @Test
@@ -209,16 +289,12 @@ class AiModuleUnitTest {
             public LlmResult complete(LlmRequest request) {
                 int n = attempts.incrementAndGet();
                 String out = (n == 1)
-                        ? "{\"wrong_field\": 123}" // 第 1 次违反 ai-qa.json Schema
+                        ? "{\"wrong_field\": 123}"
                         : "```json\n{\"content\":\"修复后的回答\",\"unsupported\":false,\"citations\":[]}\n```";
                 return new LlmResult(out, null, List.of(), LlmUsage.zero(), "deepseek-flash", 5L, "stop", "req", true);
             }
-
-            @Override
-            public void stream(LlmRequest request, LlmStreamHandler handler) { }
-
-            @Override
-            public String resolveModel(ModelClass modelClass) { return "deepseek-flash"; }
+            @Override public void stream(LlmRequest request, LlmStreamHandler handler) { }
+            @Override public String resolveModel(ModelClass modelClass) { return "deepseek-flash"; }
         };
 
         StructuredOutputExecutor executor = new StructuredOutputExecutor(flakyGateway, validator);
@@ -229,7 +305,6 @@ class AiModuleUnitTest {
         assertEquals("修复后的回答", repaired.data().get("content"));
         assertEquals(2, attempts.get());
 
-        // 若连续 2 次均输出非法 JSON，必须抛出 502 LLM_INVALID_OUTPUT
         LlmGateway alwaysBroken = new LlmGateway() {
             @Override
             public LlmResult complete(LlmRequest request) {
@@ -259,14 +334,80 @@ class AiModuleUnitTest {
         assertEquals("Q_1", r2);
         assertEquals(1, counter.get());
 
-        // 不同用户使用相同幂等键互不干扰
         String rUserB = executor.execute(userB, "GEN_Q", "key-100", Map.of("kp", "kp-1"), () -> "Q_" + counter.incrementAndGet());
         assertEquals("Q_2", rUserB);
 
-        // 同一用户同一幂等键篡改请求参数必须抛 409 CONFLICT
         AiException conflict = assertThrows(AiException.class, () ->
                 executor.execute(userA, "GEN_Q", "key-100", Map.of("kp", "kp-2"), () -> "Q_3"));
         assertEquals(AiErrorCode.CONFLICT, conflict.getErrorCode());
+    }
+
+    @Test
+    void reflectiveRedisAdapterAndDistributedRateLimiterShouldWorkAndGracefullyDegrade() {
+        // 1. 模拟正常工作的 StringRedisTemplate 反射接口
+        FakeRedisTemplate workingRedis = new FakeRedisTemplate(false);
+        ReflectiveRedisStateAdapter adapter = new ReflectiveRedisStateAdapter(workingRedis);
+        adapter.set("k1", "val1", Duration.ofMinutes(5));
+        assertEquals(Optional.of("val1"), adapter.get("k1"));
+        assertTrue(adapter.setIfAbsent("nx-key", "1", Duration.ofMinutes(1)));
+        assertFalse(adapter.setIfAbsent("nx-key", "2", Duration.ofMinutes(1)));
+
+        UserRateLimiter distLimiter = new UserRateLimiter(2, 10, adapter);
+        UUID u = UUID.randomUUID();
+        distLimiter.checkAndConsume(u);
+        distLimiter.checkAndConsume(u);
+        AiException rateEx = assertThrows(AiException.class, () -> distLimiter.checkAndConsume(u));
+        assertEquals(AiErrorCode.RATE_LIMITED, rateEx.getErrorCode());
+
+        // 2. 模拟 Redis 宕机抛异常时自动无缝回退本地内存限流
+        ReflectiveRedisStateAdapter brokenAdapter = new ReflectiveRedisStateAdapter(new FakeRedisTemplate(true));
+        brokenAdapter.set("fallback-key", "ok", Duration.ofMinutes(1));
+        assertEquals(Optional.of("ok"), brokenAdapter.get("fallback-key"));
+    }
+
+    @Test
+    void springAiBridgeGatewayShouldDelegateToHttpFallbackWhenChatModelAbsent() {
+        AiProperties props = new AiProperties();
+        props.setModelFast("deepseek-flash");
+        props.setModelPro("deepseek-v4-pro");
+        DeepSeekLlmGateway httpGw = new DeepSeekLlmGateway(props);
+        SpringAiBridgeLlmGateway bridge = new SpringAiBridgeLlmGateway(null, props, httpGw);
+
+        assertEquals("deepseek-flash", bridge.resolveModel(ModelClass.FAST));
+        assertEquals("deepseek-v4-pro", bridge.resolveModel(ModelClass.DEEPSEEK_PRO));
+    }
+
+    @Test
+    void aiDiagnosticsServiceShouldCalculateLatencyPercentilesAndDeepSeekPeakOffPeakCosts() {
+        AiProperties props = new AiProperties();
+        props.setLlmMode("live");
+        AiPersistencePort.InMemoryAiPersistenceAdapter store = new AiPersistencePort.InMemoryAiPersistenceAdapter(false);
+
+        Instant peakTime = Instant.parse("2026-12-23T02:00:00Z");    // 周三 02:00 UTC 高峰
+        Instant offPeakTime = Instant.parse("2026-12-26T12:00:00Z"); // 周六 12:00 UTC 周末全天错峰半价
+
+        store.recordLlmCall(new AiPersistencePort.LlmCallRecord(
+                "1", "r1", UUID.randomUUID(), "qa", "v1", "deepseek-flash", "live",
+                100_000, 50_000, 420L, "SUCCEEDED", null, null, peakTime));
+        store.recordLlmCall(new AiPersistencePort.LlmCallRecord(
+                "2", "r2", UUID.randomUUID(), "qa", "v1", "deepseek-flash", "live",
+                100_000, 50_000, 880L, "SUCCEEDED", null, null, offPeakTime));
+        store.recordLlmCall(new AiPersistencePort.LlmCallRecord(
+                "3", "r3", UUID.randomUUID(), "recap", "v1", "deepseek-v4-pro", "fallback_mock",
+                0, 0, 12L, "DEGRADED", "LLM_TIMEOUT", "timeout", offPeakTime));
+
+        ResilientLlmGateway gw = new ResilientLlmGateway(props, new DeepSeekLlmGateway(props), new MockLlmGateway(props), store);
+        AiDiagnosticsService diag = new AiDiagnosticsService(store, props, gw);
+        AiDiagnosticsService.DiagnosticsSnapshot snap = diag.summarizeRecentCalls(20);
+
+        assertEquals(3, snap.sampledCalls());
+        assertEquals(2, snap.succeededCalls());
+        assertEquals(1, snap.degradedCalls());
+        assertEquals(200_000L, snap.totalPromptTokens());
+        assertEquals(100_000L, snap.totalCompletionTokens());
+        assertTrue(snap.estimatedLiveCostUsd() > 0.0);
+        assertEquals(420L, snap.perExpertMetrics().get("qa").p50LatencyMs());
+        assertEquals(880L, snap.perExpertMetrics().get("qa").p95LatencyMs());
     }
 
     @Test
@@ -285,7 +426,7 @@ class AiModuleUnitTest {
 
         QaDtos.QaDonePayload second = ctx.qaService.answerSync(CurrentUserProvider.DEMO_USER_ID, req, "req_cache_2");
         int afterSecond = ctx.persistencePort.listRecentLlmCalls(100).size();
-        assertEquals(afterFirst, afterSecond); // 命中课程级问答缓存，未产生第二次 LLM 调用
+        assertEquals(afterFirst, afterSecond);
         assertEquals(first.content(), second.content());
     }
 
@@ -541,7 +682,7 @@ class AiModuleUnitTest {
         assertThrows(AiException.class, () -> gateway.complete(req));
         assertFalse(gateway.isCircuitOpen());
         assertThrows(AiException.class, () -> gateway.complete(req));
-        assertTrue(gateway.isCircuitOpen()); // 连续 2 次 503 后熔断器开启
+        assertTrue(gateway.isCircuitOpen());
 
         UserRateLimiter limiter = new UserRateLimiter(2, 10);
         UUID u = UUID.randomUUID();
@@ -550,7 +691,6 @@ class AiModuleUnitTest {
         AiException rateEx = assertThrows(AiException.class, () -> limiter.checkAndConsume(u));
         assertEquals(AiErrorCode.RATE_LIMITED, rateEx.getErrorCode());
 
-        // 顺带校验 Recap & Review 专家 Schema 输出
         TestContext ctx = createContext("mock", true);
         Map<String, Object> recap = ctx.orchestrator.recap().generateAndSaveRecap(
                 "req_recap_1",
@@ -579,6 +719,7 @@ class AiModuleUnitTest {
                 new SessionInsightPort.NoOpSessionInsightAdapter();
         AiPersistencePort.InMemoryAiPersistenceAdapter persistence =
                 new AiPersistencePort.InMemoryAiPersistenceAdapter(true);
+        LearnerProfileAnalyzer learnerProfileAnalyzer = new LearnerProfileAnalyzer(persistence, masteryPort);
 
         PromptLoader promptLoader = new PromptLoader();
         AiJsonSchemaValidator schemaValidator = new AiJsonSchemaValidator(props.getSchemasDir());
@@ -612,13 +753,16 @@ class AiModuleUnitTest {
         QaService qaService = new QaService(
                 orchestrator, courseAccess, retrievalService, llmGateway, sseHelper, props);
         TeachbackService teachbackService = new TeachbackService(
-                orchestrator, courseAccess, retrievalService, persistence, stateMachine, llmGateway, sseHelper, props);
+                orchestrator, courseAccess, retrievalService, persistence, stateMachine,
+                llmGateway, sseHelper, props, learnerProfileAnalyzer);
         QuizService quizService = new QuizService(
-                orchestrator, courseAccess, retrievalService, persistence, masteryPort, props);
+                orchestrator, courseAccess, retrievalService, persistence, masteryPort,
+                props, learnerProfileAnalyzer);
         AiEvaluationRunner evalRunner = new AiEvaluationRunner(
                 qaService, teachbackService, quizService, persistence, citationValidator);
 
         return new TestContext(
+                courseAccess,
                 persistence,
                 sessionInsightPort,
                 schemaValidator,
@@ -632,6 +776,7 @@ class AiModuleUnitTest {
     }
 
     private record TestContext(
+            CourseAccessPort.InMemoryCourseAccessAdapter courseAccess,
             AiPersistencePort.InMemoryAiPersistenceAdapter persistencePort,
             SessionInsightPort.NoOpSessionInsightAdapter sessionInsightPort,
             AiJsonSchemaValidator schemaValidator,
@@ -642,6 +787,55 @@ class AiModuleUnitTest {
             QuizService quizService,
             AiEvaluationRunner evaluationRunner
     ) {
+    }
+
+    /**
+     * 模拟 Spring Data Redis StringRedisTemplate 反射接口供单元测试验证。
+     */
+    public static final class FakeRedisTemplate {
+        private final boolean throwOnCall;
+        private final Map<String, String> kv = new HashMap<>();
+
+        FakeRedisTemplate(boolean throwOnCall) {
+            this.throwOnCall = throwOnCall;
+        }
+
+        public FakeValueOps opsForValue() {
+            if (throwOnCall) {
+                throw new IllegalStateException("Redis down");
+            }
+            return new FakeValueOps();
+        }
+
+        public Boolean expire(Object key, Duration timeout) {
+            return Boolean.TRUE;
+        }
+
+        public final class FakeValueOps {
+            public Object get(Object key) {
+                return kv.get(String.valueOf(key));
+            }
+
+            public void set(Object key, Object value, Duration timeout) {
+                kv.put(String.valueOf(key), String.valueOf(value));
+            }
+
+            public Boolean setIfAbsent(Object key, Object value, Duration timeout) {
+                String k = String.valueOf(key);
+                if (kv.containsKey(k)) {
+                    return Boolean.FALSE;
+                }
+                kv.put(k, String.valueOf(value));
+                return Boolean.TRUE;
+            }
+
+            public Long increment(Object key) {
+                String k = String.valueOf(key);
+                long next = Long.parseLong(kv.getOrDefault(k, "0")) + 1L;
+                kv.put(k, String.valueOf(next));
+                return next;
+            }
+        }
     }
 
     @FunctionalInterface

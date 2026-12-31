@@ -21,7 +21,7 @@ public class ResilientLlmGateway implements LlmGateway {
     private static final Logger log = LoggerFactory.getLogger(ResilientLlmGateway.class);
 
     private final AiProperties properties;
-    private final DeepSeekLlmGateway liveGateway;
+    private final LlmGateway liveGateway;
     private final MockLlmGateway mockGateway;
     private final AiPersistencePort persistencePort;
 
@@ -30,7 +30,7 @@ public class ResilientLlmGateway implements LlmGateway {
 
     public ResilientLlmGateway(
             AiProperties properties,
-            DeepSeekLlmGateway liveGateway,
+            LlmGateway liveGateway,
             MockLlmGateway mockGateway,
             AiPersistencePort persistencePort
     ) {

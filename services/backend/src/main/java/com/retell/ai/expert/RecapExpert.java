@@ -10,6 +10,8 @@ import com.retell.ai.port.SessionInsightPort;
 import com.retell.ai.prompt.PromptLoader;
 import com.retell.ai.prompt.PromptTemplate;
 import com.retell.ai.rag.CitationValidator;
+import com.retell.ai.rag.ContextWindowBuilder;
+import com.retell.ai.rag.CrossModalEvidenceAligner;
 import com.retell.ai.rag.EvidenceChunk;
 
 import java.util.ArrayList;
@@ -19,7 +21,10 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * 课堂整理专家（RecapExpert，离线 deepseek-v4-pro；初赛支持 Mock/种子一键返回，并回调 B 的 SessionInsightPort）。
+ * 课堂整理专家（RecapExpert，升级版）：
+ * - 集成 CrossModalEvidenceAligner 在调用离线 deepseek-v4-pro 前自动提取跨模态（PPT vs 录音）冲突/缺口锚点；
+ * - 集成 ContextWindowBuilder 净化不可信课堂文本中的闭合标签与分隔符；
+ * - 对输出的所有引用字段执行严格 CitationValidator 核验并回调 SessionInsightPort。
  */
 public class RecapExpert {
 
@@ -27,6 +32,8 @@ public class RecapExpert {
     private final PromptLoader promptLoader;
     private final CitationValidator citationValidator;
     private final SessionInsightPort sessionInsightPort;
+    private final ContextWindowBuilder contextWindowBuilder;
+    private final CrossModalEvidenceAligner evidenceAligner;
 
     public RecapExpert(
             StructuredOutputExecutor structuredExecutor,
@@ -34,10 +41,30 @@ public class RecapExpert {
             CitationValidator citationValidator,
             SessionInsightPort sessionInsightPort
     ) {
+        this(
+                structuredExecutor,
+                promptLoader,
+                citationValidator,
+                sessionInsightPort,
+                new ContextWindowBuilder(800, 6000),
+                new CrossModalEvidenceAligner()
+        );
+    }
+
+    public RecapExpert(
+            StructuredOutputExecutor structuredExecutor,
+            PromptLoader promptLoader,
+            CitationValidator citationValidator,
+            SessionInsightPort sessionInsightPort,
+            ContextWindowBuilder contextWindowBuilder,
+            CrossModalEvidenceAligner evidenceAligner
+    ) {
         this.structuredExecutor = structuredExecutor;
         this.promptLoader = promptLoader;
         this.citationValidator = citationValidator;
         this.sessionInsightPort = sessionInsightPort;
+        this.contextWindowBuilder = contextWindowBuilder;
+        this.evidenceAligner = evidenceAligner;
     }
 
     @SuppressWarnings("unchecked")
@@ -49,12 +76,19 @@ public class RecapExpert {
             String sessionTitle,
             List<EvidenceChunk> evidence
     ) {
-        PromptTemplate template = promptLoader.load("recap", "v1");
+        PromptTemplate template = promptLoader.load("recap");
+        List<CrossModalEvidenceAligner.AlignmentCandidate> candidates =
+                evidenceAligner.detectCrossModalCandidates(evidence);
+
         String rendered = template.render(Map.of(
                 "session_id", sessionId,
-                "session_title", sessionTitle,
-                "evidence_json", AiJson.stringify(evidence)
+                "session_title", ContextWindowBuilder.sanitizeUntrustedText(sessionTitle),
+                "evidence_json", contextWindowBuilder.buildSafeEvidenceJson(evidence)
         ));
+
+        String userInstruction = candidates.isEmpty()
+                ? "请整理本节课的课堂脉络与冲突/缺口发现项，仅返回 JSON。"
+                : "请整理本节课的课堂脉络与发现项（预对齐跨模态候选线索：" + AiJson.stringify(candidates) + "），仅返回 JSON。";
 
         LlmRequest request = LlmRequest.builder()
                 .expert("recap")
@@ -64,7 +98,7 @@ public class RecapExpert {
                 .sessionId(sessionId)
                 .messages(List.of(
                         LlmMessage.system(rendered),
-                        LlmMessage.user("请整理本节课的课堂脉络与冲突/缺口发现项，仅返回 JSON。")
+                        LlmMessage.user(userInstruction)
                 ))
                 .evidence(evidence)
                 .responseSchema("ai-recap.json")
@@ -74,7 +108,10 @@ public class RecapExpert {
                 .temperature(0.2)
                 .maxTokens(2048)
                 .requestId(requestId)
-                .metadata(Map.of("session_title", sessionTitle))
+                .metadata(Map.of(
+                        "session_title", sessionTitle,
+                        "candidate_count", String.valueOf(candidates.size())
+                ))
                 .build();
 
         StructuredOutputExecutor.ValidatedLlmOutput out =
