@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://retell.local/schemas/ai-question.json",
+  "title": "AiQuestionGenerationOutput",
+  "description": "QuizExpert 出题内部结构化输出契约（含服务端保存的 answer 与 rubric，公开接口不返回 answer/rubric）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["questions"],
+  "properties": {
+    "questions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "stem",
+          "options",
+          "difficulty",
+          "knowledge_point_id",
+          "answer",
+          "rubric",
+          "citations"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["ISOMORPHIC", "TRANSFER"]
+          },
+          "stem": {
+            "type": "string",
+            "minLength": 1
+          },
+          "options": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "difficulty": {
+            "type": "string",
+            "enum": ["EASY", "MEDIUM", "HARD"]
+          },
+          "knowledge_point_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "answer": {
+            "type": "string",
+            "minLength": 1,
+            "description": "参考答案，仅服务端存储，禁止出现在公开响应"
+          },
+          "rubric": {
+            "type": "array",
+            "minItems": 1,
+            "description": "评分要点列表，仅服务端存储，禁止出现在公开响应",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["criterion", "weight"],
+              "properties": {
+                "criterion": { "type": "string", "minLength": 1 },
+                "weight": { "type": "number", "minimum": 0, "maximum": 1 }
+              }
+            }
+          },
+          "citations": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/citation" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "citation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asset_id", "quote"],
+      "properties": {
+        "chunk_id": { "type": ["string", "null"] },
+        "asset_id": { "type": "string", "minLength": 1 },
+        "segment_id": { "type": ["string", "null"] },
+        "page": { "type": ["integer", "null"], "minimum": 1 },
+        "start_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "end_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "quote": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}
