@@ -1,0 +1,49 @@
+[
+  {
+    "id": "44444444-4444-4444-8444-444444444441",
+    "jobId": "22222222-2222-4222-8222-222222222222",
+    "type": "UNCERTAINTY",
+    "title": "“可导”和“连续”的关系需要核对",
+    "detail": "演示转写讨论了连续与可导的关系，但板书识别置信度较低。建议先核对条件，再用于回讲。",
+    "sourceRefs": [
+      {
+        "kind": "TRANSCRIPT",
+        "segmentSeq": 0,
+        "startMs": 0,
+        "endMs": 18000,
+        "quote": "同学们，上节课我们学了极限。今天先回忆一下：导数刻画的是函数在某一点的瞬时变化率…"
+      }
+    ],
+    "confidence": 0.72,
+    "status": "OPEN",
+    "provenance": "MOCK",
+    "createdAt": "2026-12-26T04:00:03Z"
+  },
+  {
+    "id": "44444444-4444-4444-8444-444444444442",
+    "jobId": "22222222-2222-4222-8222-222222222222",
+    "type": "CONFLICT",
+    "title": "课件旧表述与老师口头补充可能不一致",
+    "detail": "演示数据：课件中的表述较旧，口头讲解补充了可导条件。两种说法都保留，等待学生确认，不静默改写。",
+    "sourceRefs": [
+      {
+        "kind": "TRANSCRIPT",
+        "segmentSeq": 1,
+        "startMs": 18000,
+        "endMs": 42000,
+        "quote": "请注意，可导一定连续，但连续不一定可导。"
+      },
+      {
+        "kind": "TRANSCRIPT",
+        "segmentSeq": 2,
+        "startMs": 42000,
+        "endMs": 62000,
+        "quote": "课件上有一处旧表述，我这里口头补充一下。"
+      }
+    ],
+    "confidence": 0.86,
+    "status": "OPEN",
+    "provenance": "MOCK",
+    "createdAt": "2026-12-26T04:00:03Z"
+  }
+]
