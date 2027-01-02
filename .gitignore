@@ -23,6 +23,7 @@ services/worker/.coverage
 
 # Node / Vite
 node_modules/
+.vite/
 apps/web/dist/
 *.tsbuildinfo
 
